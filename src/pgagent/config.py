@@ -37,6 +37,11 @@ class Settings(BaseSettings):
     autovacuum_lag_min_dead: int = 10_000
     autovacuum_tune_scale_factor: float = 0.02
     autovacuum_tune_threshold: int = 50
+    slot_retained_wal_bytes: int = 256 * 1024 * 1024
+    prepared_xact_seconds: int = 300
+    seq_exhaustion_ratio: float = 0.75
+    deadlock_delta_threshold: int = 1
+    unused_index_min_bytes: int = 10 * 1024 * 1024
 
     # policy
     max_actions_per_hour: int = 20

@@ -1,3 +1,5 @@
+from typing import NamedTuple
+
 from pgagent.config import settings as s
 from pgagent.policy.catalog import is_maintenance_query
 from pgagent.schemas import Finding, FindingType
@@ -5,10 +7,26 @@ from pgagent.tools.pg import (
     get_activity,
     get_btree_index_stat,
     get_connection_usage,
+    get_database_deadlocks,
     get_index_stats,
+    get_prepared_xacts,
     get_replication,
+    get_replication_slots,
+    get_sequences,
     get_table_stats,
 )
+
+
+class _DeadlockSample(NamedTuple):
+    deadlocks: int
+    stats_reset: object
+
+
+_DEADLOCK_BASELINE: dict[str, _DeadlockSample] = {}
+
+
+def reset_deadlock_baseline() -> None:
+    _DEADLOCK_BASELINE.clear()
 
 
 def _has_custom_autovacuum(reloptions: list[str] | None) -> bool:
@@ -18,6 +36,33 @@ def _has_custom_autovacuum(reloptions: list[str] | None) -> bool:
         opt.startswith(("autovacuum_vacuum_scale_factor=", "autovacuum_vacuum_threshold="))
         for opt in reloptions
     )
+
+
+def _find_root_blockers(pid: int, blocked_by_map: dict[int, list[int]]) -> set[int]:
+    """Walk blocked_by edges upward to unblocked root blocker PID(s); cycle-safe."""
+    roots: set[int] = set()
+    visited: set[int] = {pid}
+    blockers_seen: set[int] = set()
+    stack = [b for b in blocked_by_map.get(pid, []) if b != pid]
+    while stack:
+        cur = stack.pop()
+        blockers_seen.add(cur)
+        if cur in visited:
+            continue
+        visited.add(cur)
+        parents = [p for p in blocked_by_map.get(cur, []) if p != cur]
+        if not parents:
+            roots.add(cur)
+        else:
+            for p in parents:
+                blockers_seen.add(p)
+                if p not in visited:
+                    stack.append(p)
+    if not roots:
+        # Pure cycle (e.g. transient deadlock): pick a deterministic representative among blockers
+        candidates = blockers_seen or visited
+        roots.add(min(candidates))
+    return roots
 
 
 def check_tables(conn) -> list[Finding]:
@@ -85,32 +130,74 @@ def check_indexes(conn) -> list[Finding]:
                 target=target,
                 evidence={"invalid_indexes": invalid, "reason": "invalid_index"},
             ))
-            continue
+        else:
+            bloated = []
+            max_ratio = 0.0
+            for i in indexes:
+                if i.get("amname") == "btree" and (i.get("index_bytes") or 0) >= s.index_bloat_min_bytes:
+                    st = get_btree_index_stat(conn, i["index_oid"])
+                    if st and st.get("avg_leaf_density") is not None:
+                        bloat_ratio = round((100.0 - float(st["avg_leaf_density"])) / 100.0, 3)
+                        if bloat_ratio >= s.index_bloat_ratio:
+                            bloated.append({
+                                "index_name": i["index_name"],
+                                "bloat_ratio": bloat_ratio,
+                                "index_bytes": i["index_bytes"],
+                                "density": st["avg_leaf_density"],
+                            })
+                            max_ratio = max(max_ratio, bloat_ratio)
+            if bloated:
+                out.append(Finding(
+                    type=FindingType.INDEX_BLOAT,
+                    severity="critical" if max_ratio >= 0.5 else "warning",
+                    target=target,
+                    evidence={
+                        "bloated_indexes": bloated,
+                        "bloat_ratio": max_ratio,
+                        "index_name": bloated[0]["index_name"],
+                    },
+                ))
 
-        bloated = []
-        max_ratio = 0.0
+        # Index waste (high-risk escalate-only): duplicate indexes & large unused non-unique indexes
+        sig_groups: dict[tuple, list[str]] = {}
+        unused: list[dict] = []
         for i in indexes:
-            if i.get("amname") == "btree" and (i.get("index_bytes") or 0) >= s.index_bloat_min_bytes:
-                st = get_btree_index_stat(conn, i["index_oid"])
-                if st and st.get("avg_leaf_density") is not None:
-                    bloat_ratio = round((100.0 - float(st["avg_leaf_density"])) / 100.0, 3)
-                    if bloat_ratio >= s.index_bloat_ratio:
-                        bloated.append({
-                            "index_name": i["index_name"],
-                            "bloat_ratio": bloat_ratio,
-                            "index_bytes": i["index_bytes"],
-                            "density": st["avg_leaf_density"],
-                        })
-                        max_ratio = max(max_ratio, bloat_ratio)
-        if bloated:
+            if not i.get("is_valid"):
+                continue
+            if i.get("indkey") is not None and i.get("indclass") is not None:
+                sig = (
+                    i.get("amname"),
+                    i.get("indkey"),
+                    i.get("indnkeyatts"),
+                    i.get("indclass"),
+                    i.get("indcollation"),
+                    i.get("indoption"),
+                    i.get("indexprs") or "",
+                    i.get("indpred") or "",
+                )
+                sig_groups.setdefault(sig, []).append(i["index_name"])
+            if (
+                i.get("idx_scan") == 0
+                and not i.get("is_unique", False)
+                and not i.get("is_primary", False)
+                and not i.get("has_constraint", False)
+                and (i.get("index_bytes") or 0) >= s.unused_index_min_bytes
+            ):
+                unused.append({
+                    "index_name": i["index_name"],
+                    "index_bytes": i["index_bytes"],
+                    "idx_scan": 0,
+                })
+        duplicate_groups = [sorted(names) for names in sig_groups.values() if len(names) >= 2]
+        if duplicate_groups or unused:
             out.append(Finding(
-                type=FindingType.INDEX_BLOAT,
-                severity="critical" if max_ratio >= 0.5 else "warning",
+                type=FindingType.INDEX_WASTE,
+                severity="warning",
                 target=target,
                 evidence={
-                    "bloated_indexes": bloated,
-                    "bloat_ratio": max_ratio,
-                    "index_name": bloated[0]["index_name"],
+                    "duplicate_groups": duplicate_groups,
+                    "unused_indexes": unused,
+                    "unused_min_bytes": s.unused_index_min_bytes,
                 },
             ))
     return out
@@ -142,17 +229,53 @@ def check_sessions(conn) -> list[Finding]:
                     "query": (r.get("query") or "")[:200],
                 },
             ))
-    # lock waits: one finding per root blocker
-    waiting = [r for r in rows if r["wait_event_type"] == "Lock" and (r["query_age_s"] or 0) >= s.lock_wait_seconds]
-    blockers: dict[int, list[dict]] = {}
-    for w in waiting:
-        for b in w["blocked_by"]:
-            blockers.setdefault(b, []).append(w)
-    for pid, ws in blockers.items():
-        out.append(Finding(type=FindingType.LOCK_WAIT, severity="critical" if len(ws) >= 3 else "warning",
-                           target=f"pid:{pid}",
-                           evidence={"blocker_pid": pid, "waiters": len(ws),
-                                     "max_wait_s": round(max(w["query_age_s"] for w in ws), 1)}))
+    # lock waits: collapse multi-hop chains to one finding per root blocker
+    blocked_by_map: dict[int, list[int]] = {
+        r["pid"]: list(r.get("blocked_by") or []) for r in rows
+    }
+    qualifying_roots: set[int] = set()
+    for r in rows:
+        if (
+            r["wait_event_type"] == "Lock"
+            and (r["query_age_s"] or 0) >= s.lock_wait_seconds
+            and blocked_by_map.get(r["pid"])
+        ):
+            qualifying_roots.update(_find_root_blockers(r["pid"], blocked_by_map))
+
+    root_waiters: dict[int, dict[int, dict]] = {root: {} for root in qualifying_roots}
+    for r in rows:
+        if not blocked_by_map.get(r["pid"]):
+            continue
+        for root in _find_root_blockers(r["pid"], blocked_by_map):
+            if root in root_waiters and r["pid"] != root:
+                root_waiters[root][r["pid"]] = r
+
+    rows_by_pid = {r["pid"]: r for r in rows}
+    for root_pid, waiter_map in root_waiters.items():
+        if not waiter_map:
+            continue
+        direct_waiters = sum(
+            1 for r in waiter_map.values() if root_pid in blocked_by_map.get(r["pid"], [])
+        )
+        transitive_waiters = len(waiter_map)
+        wait_ages = [(w["query_age_s"] or 0) for w in waiter_map.values()]
+        root_row = rows_by_pid.get(root_pid)
+        if root_row and root_row["wait_event_type"] == "Lock" and blocked_by_map.get(root_pid):
+            # Pure cycle: include the representative root's own wait time so max_wait_s reflects the cycle
+            wait_ages.append(root_row["query_age_s"] or 0)
+        out.append(Finding(
+            type=FindingType.LOCK_WAIT,
+            severity="critical" if transitive_waiters >= 3 else "warning",
+            target=f"pid:{root_pid}",
+            evidence={
+                "blocker_pid": root_pid,
+                "waiters": transitive_waiters,
+                "direct_waiters": direct_waiters,
+                "transitive_waiters": transitive_waiters,
+                "waiter_pids": sorted(waiter_map.keys()),
+                "max_wait_s": round(max(wait_ages), 1),
+            },
+        ))
 
     usage = get_connection_usage(conn)
     if usage and usage.get("max_conns"):
@@ -201,10 +324,136 @@ def check_sessions(conn) -> list[Finding]:
     return out
 
 def check_replication(conn) -> list[Finding]:
-    return [Finding(type=FindingType.REPLICATION_LAG, severity="critical",
-                    target=f"replica:{r['application_name']}",
-                    evidence={"lag_bytes": r["lag_bytes"], "state": r["state"], "replay_lag_s": r["replay_lag_s"]})
-            for r in get_replication(conn) if (r["lag_bytes"] or 0) >= s.repl_lag_bytes]
+    out = [
+        Finding(
+            type=FindingType.REPLICATION_LAG,
+            severity="critical",
+            target=f"replica:{r['application_name']}",
+            evidence={
+                "lag_bytes": r["lag_bytes"],
+                "state": r["state"],
+                "replay_lag_s": r["replay_lag_s"],
+            },
+        )
+        for r in get_replication(conn)
+        if (r["lag_bytes"] or 0) >= s.repl_lag_bytes
+    ]
+    for slot in get_replication_slots(conn):
+        retained = slot.get("retained_wal_bytes")
+        if (
+            not slot.get("active", False)
+            and retained is not None
+            and retained >= s.slot_retained_wal_bytes
+        ):
+            is_crit = (
+                retained >= s.slot_retained_wal_bytes * 4
+                or slot.get("wal_status") in ("unreserved", "lost")
+            )
+            out.append(Finding(
+                type=FindingType.INACTIVE_REPLICATION_SLOT,
+                severity="critical" if is_crit else "warning",
+                target=f"slot:{slot['slot_name']}",
+                evidence={
+                    "slot_name": slot["slot_name"],
+                    "slot_type": slot.get("slot_type"),
+                    "wal_status": slot.get("wal_status"),
+                    "retained_wal_bytes": retained,
+                    "threshold_bytes": s.slot_retained_wal_bytes,
+                    "xmin": slot.get("xmin"),
+                    "catalog_xmin": slot.get("catalog_xmin"),
+                },
+            ))
+    return out
+
+def check_prepared_xacts(conn) -> list[Finding]:
+    out = []
+    for px in get_prepared_xacts(conn):
+        age_s = px.get("age_s")
+        if age_s is not None and age_s >= s.prepared_xact_seconds:
+            out.append(Finding(
+                type=FindingType.PREPARED_XACT,
+                severity="critical" if age_s >= s.prepared_xact_seconds * 5 else "warning",
+                target=f"prepared_xact:{px['gid']}",
+                evidence={
+                    "gid": px["gid"],
+                    "xid": px.get("xid"),
+                    "owner": px.get("owner"),
+                    "database": px.get("database"),
+                    "age_s": round(age_s, 1),
+                    "threshold_s": s.prepared_xact_seconds,
+                },
+            ))
+    return out
+
+
+def check_sequences(conn) -> list[Finding]:
+    out = []
+    for seq in get_sequences(conn):
+        if seq.get("cycle"):
+            continue
+        last_val = seq.get("last_value")
+        max_val = seq.get("max_value")
+        inc = seq.get("increment_by") or 1
+        if last_val is None or not max_val or max_val <= 0 or inc <= 0:
+            continue
+        ratio = last_val / max_val
+        if ratio >= s.seq_exhaustion_ratio:
+            out.append(Finding(
+                type=FindingType.SEQUENCE_EXHAUSTION,
+                severity="critical" if ratio >= 0.9 else "warning",
+                target=f"{seq['schemaname']}.{seq['sequencename']}",
+                evidence={
+                    "data_type": seq.get("data_type"),
+                    "last_value": last_val,
+                    "max_value": max_val,
+                    "ratio": round(ratio, 4),
+                    "threshold_ratio": s.seq_exhaustion_ratio,
+                },
+            ))
+    return out
+
+
+def check_deadlocks(conn) -> list[Finding]:
+    row = get_database_deadlocks(conn)
+    if not row or row.get("deadlocks") is None:
+        return []
+    datname = row["datname"]
+    current = int(row["deadlocks"])
+    stats_reset = row.get("stats_reset")
+
+    prev_entry = _DEADLOCK_BASELINE.get(datname)
+    _DEADLOCK_BASELINE[datname] = _DeadlockSample(current, stats_reset)
+
+    if prev_entry is None:
+        return []
+
+    if stats_reset != prev_entry.stats_reset or current < prev_entry.deadlocks:
+        return []
+
+    delta = current - prev_entry.deadlocks
+    if delta >= s.deadlock_delta_threshold:
+        return [Finding(
+            type=FindingType.DEADLOCK,
+            severity="critical" if delta >= 5 else "warning",
+            target=f"db:{datname}",
+            evidence={
+                "database": datname,
+                "deadlocks_delta": delta,
+                "deadlocks_total": current,
+                "prev_deadlocks": prev_entry.deadlocks,
+                "threshold_delta": s.deadlock_delta_threshold,
+            },
+        )]
+    return []
+
 
 def run_all_checks(conn) -> list[Finding]:
-    return check_tables(conn) + check_indexes(conn) + check_sessions(conn) + check_replication(conn)
+    return (
+        check_tables(conn)
+        + check_indexes(conn)
+        + check_sessions(conn)
+        + check_replication(conn)
+        + check_prepared_xacts(conn)
+        + check_sequences(conn)
+        + check_deadlocks(conn)
+    )
