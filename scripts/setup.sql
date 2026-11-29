@@ -103,3 +103,108 @@ DO $$ BEGIN
     EXECUTE 'GRANT USAGE ON SCHEMA workload TO agent_exec, agent_ro';
   END IF;
 END $$;
+
+-- 4. LEAST-PRIVILEGE SECURITY DEFINER AUTOVACUUM TUNING WRAPPERS (ADR-0004)
+CREATE OR REPLACE FUNCTION public.agent_set_autovacuum(
+  schema_name text,
+  table_name text,
+  scale_factor numeric,
+  threshold integer
+) RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+  v_relkind "char";
+BEGIN
+  IF schema_name IS NULL OR table_name IS NULL OR scale_factor IS NULL OR threshold IS NULL THEN
+    RAISE EXCEPTION 'null argument not allowed' USING ERRCODE = 'invalid_parameter_value';
+  END IF;
+
+  IF schema_name !~ '^[A-Za-z_][A-Za-z0-9_]*$' OR length(schema_name) > 63 THEN
+    RAISE EXCEPTION 'invalid schema identifier: %', schema_name USING ERRCODE = 'invalid_parameter_value';
+  END IF;
+
+  IF table_name !~ '^[A-Za-z_][A-Za-z0-9_]*$' OR length(table_name) > 63 THEN
+    RAISE EXCEPTION 'invalid table identifier: %', table_name USING ERRCODE = 'invalid_parameter_value';
+  END IF;
+
+  IF schema_name IN ('pg_catalog', 'information_schema', 'pg_toast', 'agent') THEN
+    RAISE EXCEPTION 'protected schema not allowed: %', schema_name USING ERRCODE = 'invalid_parameter_value';
+  END IF;
+
+  IF scale_factor < 0.001 OR scale_factor > 0.2 THEN
+    RAISE EXCEPTION 'scale_factor out of bounds [0.001, 0.2]: %', scale_factor USING ERRCODE = 'invalid_parameter_value';
+  END IF;
+
+  IF threshold < 0 OR threshold > 10000 THEN
+    RAISE EXCEPTION 'threshold out of bounds [0, 10000]: %', threshold USING ERRCODE = 'invalid_parameter_value';
+  END IF;
+
+  SELECT c.relkind INTO v_relkind
+  FROM pg_catalog.pg_class c
+  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+  WHERE n.nspname = schema_name AND c.relname = table_name;
+
+  IF v_relkind IS DISTINCT FROM 'r' THEN
+    RAISE EXCEPTION 'target %.% is not an ordinary table', schema_name, table_name USING ERRCODE = 'invalid_parameter_value';
+  END IF;
+
+  EXECUTE format(
+    'ALTER TABLE %I.%I SET (autovacuum_vacuum_scale_factor = %s, autovacuum_vacuum_threshold = %s)',
+    schema_name, table_name, scale_factor, threshold
+  );
+END;
+$$;
+
+ALTER FUNCTION public.agent_set_autovacuum(text, text, numeric, integer) OWNER TO bluebox_owner;
+REVOKE ALL ON FUNCTION public.agent_set_autovacuum(text, text, numeric, integer) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.agent_set_autovacuum(text, text, numeric, integer) TO agent_exec;
+
+CREATE OR REPLACE FUNCTION public.agent_reset_autovacuum(
+  schema_name text,
+  table_name text
+) RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+  v_relkind "char";
+BEGIN
+  IF schema_name IS NULL OR table_name IS NULL THEN
+    RAISE EXCEPTION 'null argument not allowed' USING ERRCODE = 'invalid_parameter_value';
+  END IF;
+
+  IF schema_name !~ '^[A-Za-z_][A-Za-z0-9_]*$' OR length(schema_name) > 63 THEN
+    RAISE EXCEPTION 'invalid schema identifier: %', schema_name USING ERRCODE = 'invalid_parameter_value';
+  END IF;
+
+  IF table_name !~ '^[A-Za-z_][A-Za-z0-9_]*$' OR length(table_name) > 63 THEN
+    RAISE EXCEPTION 'invalid table identifier: %', table_name USING ERRCODE = 'invalid_parameter_value';
+  END IF;
+
+  IF schema_name IN ('pg_catalog', 'information_schema', 'pg_toast', 'agent') THEN
+    RAISE EXCEPTION 'protected schema not allowed: %', schema_name USING ERRCODE = 'invalid_parameter_value';
+  END IF;
+
+  SELECT c.relkind INTO v_relkind
+  FROM pg_catalog.pg_class c
+  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+  WHERE n.nspname = schema_name AND c.relname = table_name;
+
+  IF v_relkind IS DISTINCT FROM 'r' THEN
+    RAISE EXCEPTION 'target %.% is not an ordinary table', schema_name, table_name USING ERRCODE = 'invalid_parameter_value';
+  END IF;
+
+  EXECUTE format(
+    'ALTER TABLE %I.%I RESET (autovacuum_vacuum_scale_factor, autovacuum_vacuum_threshold)',
+    schema_name, table_name
+  );
+END;
+$$;
+
+ALTER FUNCTION public.agent_reset_autovacuum(text, text) OWNER TO bluebox_owner;
+REVOKE ALL ON FUNCTION public.agent_reset_autovacuum(text, text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.agent_reset_autovacuum(text, text) TO agent_exec;

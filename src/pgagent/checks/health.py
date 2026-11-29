@@ -9,6 +9,15 @@ from pgagent.tools.pg import (
 )
 
 
+def _has_custom_autovacuum(reloptions: list[str] | None) -> bool:
+    if not reloptions:
+        return False
+    return any(
+        opt.startswith(("autovacuum_vacuum_scale_factor=", "autovacuum_vacuum_threshold="))
+        for opt in reloptions
+    )
+
+
 def check_tables(conn) -> list[Finding]:
     out = []
     for t in get_table_stats(conn):
@@ -20,6 +29,26 @@ def check_tables(conn) -> list[Finding]:
                                severity="critical" if ratio >= 0.5 else "warning",
                                target=target,
                                evidence={"live": t["live"], "dead": t["dead"], "dead_ratio": ratio}))
+        reloptions = t.get("reloptions")
+        if not _has_custom_autovacuum(reloptions):
+            av_scale = float(t.get("default_av_scale_factor", 0.2))
+            av_thresh = int(t.get("default_av_threshold", 50))
+            eff_threshold = int(av_thresh + av_scale * t["live"])
+            if (
+                t["dead"] >= s.autovacuum_lag_min_dead
+                and t["dead"] >= eff_threshold * s.autovacuum_lag_multiplier
+            ):
+                out.append(Finding(
+                    type=FindingType.AUTOVACUUM_LAG,
+                    severity="warning",
+                    target=target,
+                    evidence={
+                        "live": t["live"],
+                        "dead": t["dead"],
+                        "effective_threshold": eff_threshold,
+                        "reloptions": reloptions,
+                    },
+                ))
         if (t["mod_since_analyze"] >= s.stale_min_mod
                 and t["mod_since_analyze"] >= s.stale_mod_ratio * max(t["live"], 1)):
             out.append(Finding(type=FindingType.STALE_STATS, severity="warning", target=target,

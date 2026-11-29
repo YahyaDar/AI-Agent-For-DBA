@@ -27,6 +27,10 @@ class Settings(BaseSettings):
     xid_age_emergency: int = 200_000_000
     index_bloat_ratio: float = 0.3
     index_bloat_min_bytes: int = 1_048_576
+    autovacuum_lag_multiplier: float = 2.0
+    autovacuum_lag_min_dead: int = 10_000
+    autovacuum_tune_scale_factor: float = 0.02
+    autovacuum_tune_threshold: int = 50
 
     # policy
     max_actions_per_hour: int = 20
@@ -37,6 +41,8 @@ class Settings(BaseSettings):
             "reindex_concurrently": 5,
             "terminate_backend": 5,
             "vacuum_freeze": 5,
+            "tune_autovacuum": 5,
+            "reset_autovacuum": 5,
         }
     )
     reindex_max_bytes: int = 1_000_000_000

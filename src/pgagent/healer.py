@@ -36,6 +36,20 @@ def propose(f: Finding) -> ProposedAction | None:
         return ProposedAction(finding_id=f.id, action_id=ActionId.REINDEX_CONCURRENTLY, proposed_by="rules",
                               params={"schema_name": schema, "table": table},
                               rationale=f"{f.type.value} detected")
+    if f.type == FindingType.AUTOVACUUM_LAG:
+        schema, table = f.target.split(".", 1)
+        return ProposedAction(
+            finding_id=f.id,
+            action_id=ActionId.TUNE_AUTOVACUUM,
+            proposed_by="rules",
+            params={
+                "schema_name": schema,
+                "table": table,
+                "scale_factor": settings.autovacuum_tune_scale_factor,
+                "threshold": settings.autovacuum_tune_threshold,
+            },
+            rationale=f"{f.type.value} detected",
+        )
     if f.type == FindingType.IDLE_IN_TXN:
         return ProposedAction(finding_id=f.id, action_id=ActionId.TERMINATE_BACKEND, proposed_by="rules",
                               params={"pid": f.evidence["pid"]}, rationale="long idle-in-transaction session")

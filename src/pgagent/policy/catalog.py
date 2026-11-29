@@ -11,6 +11,10 @@ class TableParams(Strict):
     schema_name: str = Field(pattern=IDENT, max_length=63)
     table: str = Field(pattern=IDENT, max_length=63)
 
+class AutovacuumTuneParams(TableParams):
+    scale_factor: float = Field(ge=0.001, le=0.2)
+    threshold: int = Field(ge=0, le=10_000)
+
 class PidParams(Strict):
     pid: int = Field(gt=0)
 
@@ -22,9 +26,11 @@ class ActionSpec:
 
 # Whitelist. Anything not listed is denied.
 CATALOG: dict[ActionId, ActionSpec] = {
-    ActionId.ANALYZE_TABLE:        ActionSpec(RiskTier.LOW,    TableParams, FindingType.STALE_STATS),
-    ActionId.VACUUM_TABLE:         ActionSpec(RiskTier.LOW,    TableParams, FindingType.TABLE_BLOAT),
-    ActionId.REINDEX_CONCURRENTLY: ActionSpec(RiskTier.MEDIUM, TableParams, FindingType.INDEX_BLOAT),
-    ActionId.TERMINATE_BACKEND:    ActionSpec(RiskTier.MEDIUM, PidParams,   FindingType.IDLE_IN_TXN),
-    ActionId.VACUUM_FREEZE:        ActionSpec(RiskTier.MEDIUM, TableParams, FindingType.XID_WRAPAROUND),
+    ActionId.ANALYZE_TABLE:        ActionSpec(RiskTier.LOW,    TableParams,          FindingType.STALE_STATS),
+    ActionId.VACUUM_TABLE:         ActionSpec(RiskTier.LOW,    TableParams,          FindingType.TABLE_BLOAT),
+    ActionId.REINDEX_CONCURRENTLY: ActionSpec(RiskTier.MEDIUM, TableParams,          FindingType.INDEX_BLOAT),
+    ActionId.TERMINATE_BACKEND:    ActionSpec(RiskTier.MEDIUM, PidParams,            FindingType.IDLE_IN_TXN),
+    ActionId.VACUUM_FREEZE:        ActionSpec(RiskTier.MEDIUM, TableParams,          FindingType.XID_WRAPAROUND),
+    ActionId.TUNE_AUTOVACUUM:      ActionSpec(RiskTier.MEDIUM, AutovacuumTuneParams, FindingType.AUTOVACUUM_LAG),
+    ActionId.RESET_AUTOVACUUM:     ActionSpec(RiskTier.MEDIUM, TableParams,          FindingType.AUTOVACUUM_LAG),
 }
