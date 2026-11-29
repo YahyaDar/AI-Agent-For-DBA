@@ -35,6 +35,6 @@ Superuser (`postgres`) is strictly forbidden in runtime code under `src/pgagent/
 | Role | Database(s) | Grants / Privileges | Constraints | Purpose |
 |---|---|---|---|---|
 | `bluebox_owner` | `bluebox` | Database owner, owns all Bluebox tables, views, procedures | Non-superuser | Owns application objects |
-| `agent_ro` | `bluebox`, `appdb` | `pg_monitor`, `CONNECT`, `default_transaction_read_only=on`, `statement_timeout=5s` | No SELECT on user tables, no DDL/DML | Read-only observation, detectors, policy re-checks |
+| `agent_ro` | `bluebox`, `appdb` | `pg_monitor`, `CONNECT`, `default_transaction_read_only=on`, `statement_timeout=5s`, `SELECT` on sequences (metadata only) | No SELECT on user tables, no USAGE/UPDATE on sequences, no DDL/DML | Read-only observation, detectors, policy re-checks |
 | `agent_exec` | `bluebox` | `pg_maintain`, `pg_signal_backend`, `pg_read_all_stats`, `CONNECT`, `USAGE` on schemas | NOSUPERUSER, no SELECT on user tables, no DDL/DML, cannot terminate superusers | Autonomous execution (VACUUM, ANALYZE, REINDEX CONCURRENTLY, kill idle sessions) |
 | `agent_store` | `appdb` | `CONNECT`, `USAGE` on schema `agent`, `INSERT`, `SELECT` on `agent.audit` | NOSUPERUSER, no UPDATE/DELETE/DROP (enforced by privileges + trigger), cannot connect to `bluebox` | Immutable audit logging and rate limiting |

@@ -91,17 +91,22 @@ GRANT ALL ON DATABASE bluebox TO bluebox_owner;
 
 -- Allow agent_exec and agent_ro to resolve objects in schemas
 GRANT USAGE ON SCHEMA public TO agent_exec, agent_ro;
+-- Allow agent_ro to inspect pg_sequences.last_value (SELECT only; cannot advance or modify sequences)
+GRANT SELECT ON ALL SEQUENCES IN SCHEMA public TO agent_ro;
+ALTER DEFAULT PRIVILEGES FOR ROLE bluebox_owner IN SCHEMA public GRANT SELECT ON SEQUENCES TO agent_ro;
+ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT SELECT ON SEQUENCES TO agent_ro;
 
-DO $$ BEGIN
-  IF EXISTS (SELECT FROM information_schema.schemata WHERE schema_name = 'bluebox') THEN
-    EXECUTE 'GRANT USAGE ON SCHEMA bluebox TO agent_exec, agent_ro';
-  END IF;
-  IF EXISTS (SELECT FROM information_schema.schemata WHERE schema_name = 'staging') THEN
-    EXECUTE 'GRANT USAGE ON SCHEMA staging TO agent_exec, agent_ro';
-  END IF;
-  IF EXISTS (SELECT FROM information_schema.schemata WHERE schema_name = 'workload') THEN
-    EXECUTE 'GRANT USAGE ON SCHEMA workload TO agent_exec, agent_ro';
-  END IF;
+DO $$
+DECLARE
+  v_schema text;
+BEGIN
+  FOREACH v_schema IN ARRAY ARRAY['bluebox', 'staging', 'workload'] LOOP
+    IF EXISTS (SELECT FROM information_schema.schemata WHERE schema_name = v_schema) THEN
+      EXECUTE format('GRANT USAGE ON SCHEMA %I TO agent_exec, agent_ro', v_schema);
+      EXECUTE format('GRANT SELECT ON ALL SEQUENCES IN SCHEMA %I TO agent_ro', v_schema);
+      EXECUTE format('ALTER DEFAULT PRIVILEGES FOR ROLE bluebox_owner IN SCHEMA %I GRANT SELECT ON SEQUENCES TO agent_ro', v_schema);
+    END IF;
+  END LOOP;
 END $$;
 
 -- 4. LEAST-PRIVILEGE SECURITY DEFINER AUTOVACUUM TUNING WRAPPERS (ADR-0004)

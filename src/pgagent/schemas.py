@@ -28,6 +28,10 @@ class FindingType(StrEnum):
     CONN_EXHAUSTION = "conn_exhaustion"
     RUNAWAY_QUERY = "runaway_query"
     AUTOVACUUM_LAG = "autovacuum_lag"
+    INACTIVE_REPLICATION_SLOT = "inactive_replication_slot"
+    PREPARED_XACT = "prepared_xact"
+    SEQUENCE_EXHAUSTION = "sequence_exhaustion"
+    INDEX_WASTE = "index_waste"
 
 class ActionId(StrEnum):                            # the whitelist; grows in step 5
     ANALYZE_TABLE = "analyze_table"
