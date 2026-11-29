@@ -63,6 +63,27 @@ def _record_audit(rec: AuditRecord, store_c=None) -> None:
         store.record(rec)
 
 
+def _run_action(f: Finding, action: ProposedAction, ro, store_c=None) -> AuditRecord:
+    decision = evaluate(action, f, ro, store=store_c)
+    if decision.verdict != Verdict.ALLOW:
+        rec = AuditRecord(finding=f, action=action, decision=decision)
+        _record_audit(rec, store_c)
+        print(f"[{decision.verdict.value}] {action.action_id.value} {f.target}: {'; '.join(decision.reasons)}")
+        return rec
+    before = snapshot(action, ro)
+    result = execute(action)
+    time.sleep(1)                       # let stats settle before the after-snapshot
+    after = snapshot(action, ro)
+    result = verify_postcondition(action, before, after, result)
+    rec = AuditRecord(finding=f, action=action, decision=decision,
+                      before_metrics=before, after_metrics=after, result=result)
+    _record_audit(rec, store_c)
+    print(f"[allow] {action.action_id.value} {f.target} -> {result.status}"
+          f"{' (' + str(result.duration_ms) + 'ms)' if result.duration_ms is not None else ''}"
+          f"{' ERROR: ' + result.error if result.error else ''}")
+    return rec
+
+
 def handle(f: Finding, ro, store_c=None) -> None:
     action = propose(f)
     if action is None:
@@ -71,21 +92,29 @@ def handle(f: Finding, ro, store_c=None) -> None:
         _record_audit(AuditRecord(finding=f, action=None, decision=decision), store_c)
         print(f"[escalate] {f.type.value} {f.target} -> human/copilot")
         return
-    decision = evaluate(action, f, ro, store=store_c)
-    if decision.verdict != Verdict.ALLOW:
-        _record_audit(AuditRecord(finding=f, action=action, decision=decision), store_c)
-        print(f"[{decision.verdict.value}] {action.action_id.value} {f.target}: {'; '.join(decision.reasons)}")
-        return
-    before = snapshot(action, ro)
-    result = execute(action)
-    time.sleep(1)                       # let stats settle before the after-snapshot
-    after = snapshot(action, ro)
-    result = verify_postcondition(action, before, after, result)
-    _record_audit(AuditRecord(finding=f, action=action, decision=decision,
-                              before_metrics=before, after_metrics=after, result=result), store_c)
-    print(f"[allow] {action.action_id.value} {f.target} -> {result.status}"
-          f"{' (' + str(result.duration_ms) + 'ms)' if result.duration_ms is not None else ''}"
-          f"{' ERROR: ' + result.error if result.error else ''}")
+    _run_action(f, action, ro, store_c)
+
+
+def reset_autovacuum(target: str, ro=None, store_c=None) -> AuditRecord:
+    """Revert per-table autovacuum tuning back to cluster defaults through the Policy Engine."""
+    schema, table = target.split(".", 1) if "." in target else ("", target)
+    finding = Finding(
+        type=FindingType.AUTOVACUUM_LAG,
+        severity="info",
+        target=target,
+        evidence={"source": "manual_reset"},
+    )
+    action = ProposedAction(
+        finding_id=finding.id,
+        action_id=ActionId.RESET_AUTOVACUUM,
+        proposed_by="rules",
+        params={"schema_name": schema, "table": table},
+        rationale="revert per-table autovacuum tuning to cluster defaults",
+    )
+    if ro is not None:
+        return _run_action(finding, action, ro, store_c)
+    with ro_conn() as ro_c, store_conn() as sconn:
+        return _run_action(finding, action, ro_c, sconn)
 
 
 def run_cycle() -> None:

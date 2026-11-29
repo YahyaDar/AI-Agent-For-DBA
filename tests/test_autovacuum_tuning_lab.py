@@ -237,3 +237,32 @@ def test_healer_end_to_end_tunes_audits_and_reverts_autovacuum(av_test_objects, 
             o.startswith(("autovacuum_vacuum_scale_factor=", "autovacuum_vacuum_threshold="))
             for o in reverted_opts
         )
+
+
+def test_healer_reset_autovacuum_entrypoint_reverts_and_audits(av_test_objects):
+    from pgagent.healer import reset_autovacuum
+    from pgagent.schemas import Verdict
+    from pgagent.tools.db import store_conn
+
+    with psycopg.connect(settings.exec_dsn, autocommit=True) as exec_conn:
+        exec_conn.execute("SELECT public.agent_set_autovacuum('public', 'av_tune_test', 0.02, 50)")
+
+    rec = reset_autovacuum("public.av_tune_test")
+    assert rec.decision.verdict == Verdict.ALLOW
+    assert rec.result is not None
+    assert rec.result.status == "success"
+
+    with ro_conn() as ro, store_conn() as sconn:
+        opts = _reloptions(ro, "public", "av_tune_test") or []
+        assert not any(
+            o.startswith(("autovacuum_vacuum_scale_factor=", "autovacuum_vacuum_threshold="))
+            for o in opts
+        )
+        row = sconn.execute(
+            "SELECT action_id, verdict, status FROM agent.audit "
+            "WHERE action_id = 'reset_autovacuum' AND target = 'public.av_tune_test' "
+            "ORDER BY ts DESC LIMIT 1"
+        ).fetchone()
+        assert row is not None
+        assert row["verdict"] == "allow"
+        assert row["status"] == "success"

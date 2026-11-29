@@ -308,3 +308,53 @@ def test_postcondition_and_propose_for_autovacuum_actions():
     )
     assert res_reset_fail.status == "failed"
     assert "reloptions" in (res_reset_fail.error or "")
+
+
+def test_cli_reset_autovacuum_invokes_healer_and_exits_on_deny(monkeypatch):
+    import sys
+
+    from pgagent import cli, healer
+    from pgagent.config import settings
+    from pgagent.schemas import (
+        ActionId,
+        AuditRecord,
+        ExecutionResult,
+        Finding,
+        PolicyDecision,
+        ProposedAction,
+        RiskTier,
+        Verdict,
+    )
+
+    monkeypatch.setattr(settings, "dry_run", False)
+
+    called = []
+
+    def fake_reset(target: str):
+        called.append(target)
+        f = Finding(type=FindingType.AUTOVACUUM_LAG, severity="info", target=target, evidence={})
+        a = ProposedAction(
+            finding_id=f.id,
+            action_id=ActionId.RESET_AUTOVACUUM,
+            proposed_by="rules",
+            params={"schema_name": "bluebox", "table": "rental"},
+        )
+        return AuditRecord(
+            finding=f,
+            action=a,
+            decision=PolicyDecision(verdict=Verdict.ALLOW, tier=RiskTier.MEDIUM, reasons=["all checks passed"]),
+            result=ExecutionResult(status="skipped"),
+        )
+
+    monkeypatch.setattr(cli, "reset_autovacuum", fake_reset, raising=False)
+    monkeypatch.setattr(sys, "argv", ["pgagent", "reset-autovacuum", "bluebox.rental", "--dry-run"])
+    cli.main()
+    assert called == ["bluebox.rental"]
+
+    # Policy Engine denies protected schema via healer.reset_autovacuum without executing
+    recorded = []
+    monkeypatch.setattr(healer, "_record_audit", lambda rec, store_c=None: recorded.append(rec))
+    rec = healer.reset_autovacuum("pg_catalog.pg_class", ro=_ordinary_table_ro(), store_c=_zero_store())
+    assert rec.decision.verdict == Verdict.DENY
+    assert rec.result is None
+    assert len(recorded) == 1
