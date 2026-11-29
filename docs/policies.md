@@ -255,7 +255,7 @@ All policies below have **no autonomous action** (`healer.propose()` returns `No
 |---|---|---|---|
 | `agent_ro` | `bluebox`, `appdb` | `pg_monitor`, `default_transaction_read_only = on`, `statement_timeout = 5s`, `USAGE` on target schemas, `SELECT` on sequences (read-only `last_value` metadata) | `SELECT` on user tables, `USAGE`/`UPDATE` on sequences, `SELECT`/`INSERT`/`UPDATE`/`DELETE` on `agent.audit`, any DDL/DML |
 | `agent_exec` | `bluebox` only | `NOSUPERUSER`, `pg_maintain`, `pg_signal_backend`, `pg_read_all_stats`, `USAGE` on target schemas, `EXECUTE` on `public.agent_set_autovacuum` & `public.agent_reset_autovacuum` | `CONNECT` on `appdb`, `SELECT`/`INSERT`/`UPDATE`/`DELETE`/`DROP`/`CREATE`/`ALTER` on user tables, signaling superusers |
-| `agent_store` | `appdb` only | `NOSUPERUSER`, `USAGE` on `agent`, `INSERT`/`SELECT` on `agent.audit` | `CONNECT` on `bluebox`, `UPDATE`/`DELETE`/`DROP` on `agent.audit` (enforced by both grants and `audit_no_mod` trigger) |
+| `agent_store` | `appdb` only | `NOSUPERUSER`, `USAGE` on `agent`, `INSERT`/`SELECT` on `agent.audit`, `SELECT`/`INSERT`/`UPDATE` on `agent.kb_chunks` & `agent.incidents` | `CONNECT` on `bluebox`, `UPDATE`/`DELETE`/`DROP` on `agent.audit` (enforced by both grants and `audit_no_mod` trigger), `DELETE`/`DROP` on RAG tables |
 
 ---
 

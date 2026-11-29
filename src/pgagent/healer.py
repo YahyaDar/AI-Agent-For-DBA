@@ -1,3 +1,4 @@
+import json
 import time
 
 from pgagent.audit import store
@@ -72,12 +73,47 @@ def _record_audit(rec: AuditRecord, store_c=None) -> None:
         store.record(rec)
 
 
+def _summarize_evidence(evidence: dict, max_len: int = 400) -> str:
+    raw = json.dumps(evidence, sort_keys=True, separators=(",", ":"), default=str)
+    if len(raw) <= max_len:
+        return raw
+    return raw[: max_len - 3] + "..."
+
+
+def format_escalation_alert(rec: AuditRecord) -> str:
+    """Format a structured immediate Escalation Alert for an escalated AuditRecord (ADR-0003)."""
+    reasons = "; ".join(rec.decision.reasons) if rec.decision.reasons else "-"
+    evidence_summary = _summarize_evidence(rec.finding.evidence)
+    return (
+        f"[ESCALATE ALERT] "
+        f"audit_id={rec.id} "
+        f"finding_id={rec.finding.id} "
+        f"finding_type={rec.finding.type.value} "
+        f"severity={rec.finding.severity} "
+        f"target={rec.finding.target} "
+        f"tier={rec.decision.tier.value} "
+        f"reasons={reasons!r} "
+        f"evidence={evidence_summary} "
+        f"next='pgagent diagnose --finding-id {rec.finding.id}'"
+    )
+
+
+def emit_escalation_alert(rec: AuditRecord) -> str:
+    """Immediately emit an Escalation Alert without blocking the Healer loop on LLM calls."""
+    message = format_escalation_alert(rec)
+    print(message)
+    return message
+
+
 def _run_action(f: Finding, action: ProposedAction, ro, store_c=None) -> AuditRecord:
     decision = evaluate(action, f, ro, store=store_c)
     if decision.verdict != Verdict.ALLOW:
         rec = AuditRecord(finding=f, action=action, decision=decision)
         _record_audit(rec, store_c)
-        print(f"[{decision.verdict.value}] {action.action_id.value} {f.target}: {'; '.join(decision.reasons)}")
+        if decision.verdict == Verdict.ESCALATE:
+            emit_escalation_alert(rec)
+        else:
+            print(f"[{decision.verdict.value}] {action.action_id.value} {f.target}: {'; '.join(decision.reasons)}")
         return rec
     before = snapshot(action, ro)
     result = execute(action)
@@ -93,15 +129,16 @@ def _run_action(f: Finding, action: ProposedAction, ro, store_c=None) -> AuditRe
     return rec
 
 
-def handle(f: Finding, ro, store_c=None) -> None:
+def handle(f: Finding, ro, store_c=None) -> AuditRecord:
     action = propose(f)
     if action is None:
         decision = PolicyDecision(verdict=Verdict.ESCALATE, tier=RiskTier.HIGH,
                                   reasons=["no autonomous action defined: route to advisory copilot / human"])
-        _record_audit(AuditRecord(finding=f, action=None, decision=decision), store_c)
-        print(f"[escalate] {f.type.value} {f.target} -> human/copilot")
-        return
-    _run_action(f, action, ro, store_c)
+        rec = AuditRecord(finding=f, action=None, decision=decision)
+        _record_audit(rec, store_c)
+        emit_escalation_alert(rec)
+        return rec
+    return _run_action(f, action, ro, store_c)
 
 
 def reset_autovacuum(target: str, ro=None, store_c=None) -> AuditRecord:

@@ -60,7 +60,10 @@ docker compose -f "$REPO_DIR/compose.yaml" exec -T primary psql -U bluebox_owner
 echo "=== STEP 7: RE-APPLYING SETUP & SCHEMA GRANTS ==="
 docker compose -f "$REPO_DIR/compose.yaml" exec -T primary psql -U postgres -v ON_ERROR_STOP=1 < "$REPO_DIR/scripts/setup.sql" >/dev/null
 
-echo "=== STEP 8: INITIALIZING WORKLOAD ENVIRONMENT ==="
+echo "=== STEP 8: SEEDING AGENT STORE KNOWLEDGE BASE ==="
+(cd "$REPO_DIR" && uv run python -m pgagent.cli seed-kb)
+
+echo "=== STEP 9: INITIALIZING WORKLOAD ENVIRONMENT ==="
 "$REPO_DIR/workload/run.sh" reset >/dev/null
 
 echo "=== LAB REBUILD COMPLETE ==="
