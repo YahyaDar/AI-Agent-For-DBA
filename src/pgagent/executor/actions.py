@@ -5,7 +5,13 @@ from pglast import parse_sql
 from psycopg import sql
 
 from pgagent.config import settings
-from pgagent.policy.catalog import CATALOG, PG_MAINTENANCE_QUERY_PATTERN, PidParams, TableParams
+from pgagent.policy.catalog import (
+    CATALOG,
+    PG_MAINTENANCE_QUERY_PATTERN,
+    AutovacuumTuneParams,
+    PidParams,
+    TableParams,
+)
 from pgagent.schemas import ActionId, ExecutionResult, ProposedAction
 
 EXPECTED_STMT = {
@@ -16,12 +22,37 @@ EXPECTED_STMT = {
     ActionId.VACUUM_FREEZE: "VacuumStmt",
     ActionId.TERMINATE_IDLE_CONN: "SelectStmt",
     ActionId.CANCEL_BACKEND: "SelectStmt",
+    ActionId.TUNE_AUTOVACUUM: "SelectStmt",
+    ActionId.RESET_AUTOVACUUM: "SelectStmt",
 }
+
+
+def _parse_reloptions(reloptions: list[str] | None) -> dict[str, str]:
+    parsed: dict[str, str] = {}
+    for opt in reloptions or []:
+        if "=" in opt:
+            k, v = opt.split("=", 1)
+            parsed[k] = v
+    return parsed
 
 
 def build_sql(action: ProposedAction, conn) -> str:
     """SQL comes only from fixed templates + validated params, never from the LLM."""
     p = CATALOG[action.action_id].params(**action.params)
+    if action.action_id == ActionId.TUNE_AUTOVACUUM:
+        assert isinstance(p, AutovacuumTuneParams)
+        return sql.SQL("SELECT public.agent_set_autovacuum({}, {}, {}, {})").format(
+            sql.Literal(p.schema_name),
+            sql.Literal(p.table),
+            sql.Literal(p.scale_factor),
+            sql.Literal(p.threshold),
+        ).as_string(conn)
+    if action.action_id == ActionId.RESET_AUTOVACUUM:
+        assert isinstance(p, TableParams)
+        return sql.SQL("SELECT public.agent_reset_autovacuum({}, {})").format(
+            sql.Literal(p.schema_name),
+            sql.Literal(p.table),
+        ).as_string(conn)
     if isinstance(p, TableParams):
         ident = sql.Identifier(p.schema_name, p.table)
         tmpl = {ActionId.VACUUM_TABLE: "VACUUM {}",
@@ -104,6 +135,7 @@ def snapshot(action: ProposedAction, ro) -> dict:
             "SELECT s.n_live_tup::bigint AS live, s.n_dead_tup::bigint AS dead, "
             "s.n_mod_since_analyze::bigint AS mod_since_analyze, s.last_vacuum, s.last_analyze, "
             "age(c.relfrozenxid)::bigint AS xid_age, "
+            "c.reloptions AS reloptions, "
             "pg_indexes_size(c.oid)::bigint AS index_bytes, "
             "(SELECT count(*)::int FROM pg_index i "
             " WHERE i.indrelid = c.oid AND NOT i.indisvalid) AS invalid_indexes "
@@ -229,6 +261,35 @@ def verify_postcondition(
                     "error": (
                         f"postcondition failed: backend pid={action.params.get('pid')} "
                         f"still active running the same query"
+                    ),
+                }
+            )
+    elif aid == ActionId.TUNE_AUTOVACUUM:
+        p = AutovacuumTuneParams(**action.params)
+        opts = _parse_reloptions(after.get("reloptions"))
+        actual_sf = opts.get("autovacuum_vacuum_scale_factor")
+        actual_th = opts.get("autovacuum_vacuum_threshold")
+        sf_ok = actual_sf is not None and abs(float(actual_sf) - p.scale_factor) < 1e-9
+        th_ok = actual_th is not None and int(actual_th) == p.threshold
+        if not (sf_ok and th_ok):
+            return result.model_copy(
+                update={
+                    "status": "failed",
+                    "error": (
+                        f"postcondition failed: reloptions did not match requested tuning "
+                        f"(got {after.get('reloptions')!r})"
+                    ),
+                }
+            )
+    elif aid == ActionId.RESET_AUTOVACUUM:
+        opts = _parse_reloptions(after.get("reloptions"))
+        if "autovacuum_vacuum_scale_factor" in opts or "autovacuum_vacuum_threshold" in opts:
+            return result.model_copy(
+                update={
+                    "status": "failed",
+                    "error": (
+                        f"postcondition failed: autovacuum reloptions still present after reset "
+                        f"(got {after.get('reloptions')!r})"
                     ),
                 }
             )

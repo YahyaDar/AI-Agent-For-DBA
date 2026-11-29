@@ -27,6 +27,7 @@ class FindingType(StrEnum):
     XID_WRAPAROUND = "xid_wraparound"
     CONN_EXHAUSTION = "conn_exhaustion"
     RUNAWAY_QUERY = "runaway_query"
+    AUTOVACUUM_LAG = "autovacuum_lag"
 
 class ActionId(StrEnum):                            # the whitelist; grows in step 5
     ANALYZE_TABLE = "analyze_table"
@@ -36,6 +37,8 @@ class ActionId(StrEnum):                            # the whitelist; grows in st
     VACUUM_FREEZE = "vacuum_freeze"
     TERMINATE_IDLE_CONN = "terminate_idle_conn"
     CANCEL_BACKEND = "cancel_backend"
+    TUNE_AUTOVACUUM = "tune_autovacuum"
+    RESET_AUTOVACUUM = "reset_autovacuum"
 
 class Finding(Strict):
     id: UUID = Field(default_factory=uuid4)

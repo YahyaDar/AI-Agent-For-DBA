@@ -8,7 +8,10 @@ def get_table_stats(conn) -> list[dict]:
         SELECT s.schemaname AS schema, s.relname AS "table",
                s.n_live_tup::bigint AS live, s.n_dead_tup::bigint AS dead,
                s.n_mod_since_analyze::bigint AS mod_since_analyze,
-               age(c.relfrozenxid)::bigint AS xid_age
+               age(c.relfrozenxid)::bigint AS xid_age,
+               c.reloptions AS reloptions,
+               current_setting('autovacuum_vacuum_scale_factor')::float8 AS default_av_scale_factor,
+               current_setting('autovacuum_vacuum_threshold')::bigint AS default_av_threshold
         FROM pg_stat_user_tables s
         JOIN pg_class c ON c.oid = s.relid
         WHERE s.schemaname <> 'agent'

@@ -33,6 +33,10 @@ class Settings(BaseSettings):
         default_factory=lambda: ["scenario_idle_conn", "workload_chaos", "bluebox_app"]
     )
     runaway_query_seconds: int = 60
+    autovacuum_lag_multiplier: float = 2.0
+    autovacuum_lag_min_dead: int = 10_000
+    autovacuum_tune_scale_factor: float = 0.02
+    autovacuum_tune_threshold: int = 50
 
     # policy
     max_actions_per_hour: int = 20
@@ -45,6 +49,8 @@ class Settings(BaseSettings):
             "vacuum_freeze": 5,
             "terminate_idle_conn": 5,
             "cancel_backend": 5,
+            "tune_autovacuum": 5,
+            "reset_autovacuum": 5,
         }
     )
     reindex_max_bytes: int = 1_000_000_000

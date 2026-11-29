@@ -6,7 +6,8 @@ from apscheduler.schedulers.blocking import BlockingScheduler
 from pgagent.audit.store import list_recent
 from pgagent.checks import run_all_checks
 from pgagent.config import settings
-from pgagent.healer import run_cycle
+from pgagent.healer import reset_autovacuum, run_cycle
+from pgagent.schemas import Verdict
 from pgagent.tools.db import ro_conn, store_conn
 
 
@@ -21,6 +22,9 @@ def main():
     r.add_argument("--dry-run", action="store_true")
     a = sub.add_parser("audit", help="show recent audit records")
     a.add_argument("-n", type=int, default=20)
+    ra = sub.add_parser("reset-autovacuum", help="revert per-table autovacuum tuning to cluster defaults")
+    ra.add_argument("target", help="target table in schema.table format")
+    ra.add_argument("--dry-run", action="store_true")
     args = p.parse_args()
 
     if getattr(args, "dry_run", False):
@@ -48,6 +52,10 @@ def main():
             for r_ in list_recent(c, args.n):
                 print(f"{r_['ts']:%H:%M:%S} {r_['verdict']:8} {r_['tier']:6} {r_['finding_type']:16} "
                       f"{r_['target']:26} {r_['action_id'] or '-'!s:22} {r_['status'] or '-'}  {r_['reasons']}")
+    elif args.cmd == "reset-autovacuum":
+        rec = reset_autovacuum(args.target)
+        if rec.decision.verdict != Verdict.ALLOW or (rec.result and rec.result.status == "failed"):
+            raise SystemExit(1)
 
 if __name__ == "__main__":
     main()
