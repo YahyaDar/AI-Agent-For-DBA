@@ -2,7 +2,13 @@ from pydantic import ValidationError
 
 from pgagent.audit.store import count_executed_last_hour
 from pgagent.config import settings
-from pgagent.policy.catalog import CATALOG, PROTECTED_SCHEMAS, PidParams, TableParams
+from pgagent.policy.catalog import (
+    CATALOG,
+    PROTECTED_SCHEMAS,
+    PidParams,
+    TableParams,
+    is_maintenance_query,
+)
 from pgagent.schemas import (
     ActionId,
     CheckResult,
@@ -12,6 +18,7 @@ from pgagent.schemas import (
     RiskTier,
     Verdict,
 )
+from pgagent.tools.pg import get_connection_usage
 
 AUTONOMOUS_TIERS = {RiskTier.LOW, RiskTier.MEDIUM}   # HIGH is never autonomous
 ESCALATE_CHECKS = {"vacuum_futility", "xid_emergency_ceiling"}
@@ -159,17 +166,53 @@ def evaluate(action: ProposedAction, finding: Finding, ro, store=None) -> Policy
     elif isinstance(p, PidParams):
         chk("target_matches_finding", finding.target == f"pid:{p.pid}", f"pid:{p.pid} vs {finding.target}")
         row = ro.execute(
-            "SELECT backend_type, state, application_name, "
-            "EXTRACT(EPOCH FROM now() - state_change)::float8 AS idle_s "
-            "FROM pg_stat_activity WHERE pid=%s", (p.pid,)).fetchone()
+            "SELECT a.backend_type, a.state, a.application_name, "
+            "COALESCE(r.rolsuper, false) AS is_superuser, "
+            "EXTRACT(EPOCH FROM now() - a.state_change)::float8 AS idle_s, "
+            "EXTRACT(EPOCH FROM now() - a.query_start)::float8 AS query_age_s, "
+            "left(a.query, 200) AS query "
+            "FROM pg_stat_activity a LEFT JOIN pg_roles r ON r.rolname = a.usename "
+            "WHERE a.pid=%s",
+            (p.pid,),
+        ).fetchone()
         chk("backend_exists", row is not None, "pid no longer exists")
         if row:   # re-check LIVE state at decision time, not just the stale finding
             chk("is_client_backend", row["backend_type"] == "client backend", row["backend_type"])
-            chk("still_idle_in_txn", row["state"] == "idle in transaction", str(row["state"]))
-            chk("idle_long_enough", (row["idle_s"] or 0) >= settings.idle_txn_seconds, f"{row['idle_s']}s")
             chk("not_agent_session", not (row["application_name"] or "").startswith("pgagent"), "")
-            if settings.kill_requires_blocking:
-                n = ro.execute("SELECT count(*) AS n FROM pg_stat_activity "
-                               "WHERE %s::int = ANY(pg_blocking_pids(pid))", (p.pid,)).fetchone()["n"]
-                chk("is_blocking_others", n > 0, "session is not blocking anyone")
+            if action.action_id == ActionId.TERMINATE_BACKEND:
+                chk("still_idle_in_txn", row["state"] == "idle in transaction", str(row["state"]))
+                chk("idle_long_enough", (row["idle_s"] or 0) >= settings.idle_txn_seconds, f"{row['idle_s']}s")
+                if settings.kill_requires_blocking:
+                    n = ro.execute("SELECT count(*) AS n FROM pg_stat_activity "
+                                   "WHERE %s::int = ANY(pg_blocking_pids(pid))", (p.pid,)).fetchone()["n"]
+                    chk("is_blocking_others", n > 0, "session is not blocking anyone")
+            elif action.action_id == ActionId.TERMINATE_IDLE_CONN:
+                chk("not_superuser", not bool(row.get("is_superuser", False)), "superuser session protected")
+                chk("still_plain_idle", row["state"] == "idle", str(row["state"]))
+                chk("idle_long_enough", (row["idle_s"] or 0) >= settings.idle_conn_seconds, f"{row['idle_s']}s")
+                app = row["application_name"] or ""
+                chk("app_in_allowlist", app in settings.killable_idle_apps, f"app={app!r}")
+                conn_row = get_connection_usage(ro)
+                if conn_row and conn_row["max_conns"]:
+                    ratio = conn_row["active_conns"] / conn_row["max_conns"]
+                    chk(
+                        "conn_pressure_above_threshold",
+                        ratio >= settings.conn_usage_ratio,
+                        f"{conn_row['active_conns']}/{conn_row['max_conns']} ({ratio:.2f} vs {settings.conn_usage_ratio})",
+                    )
+                else:
+                    chk("conn_pressure_above_threshold", False, "could not read max_connections")
+            elif action.action_id == ActionId.CANCEL_BACKEND:
+                chk("not_superuser", not bool(row.get("is_superuser", False)), "superuser session protected")
+                chk("still_active", row["state"] == "active", str(row["state"]))
+                chk(
+                    "query_long_enough",
+                    (row.get("query_age_s") or 0) >= settings.runaway_query_seconds,
+                    f"{row.get('query_age_s')}s",
+                )
+                chk(
+                    "not_maintenance_query",
+                    not is_maintenance_query(row.get("query")),
+                    "maintenance query protected",
+                )
     return _verdict(tier, checks)

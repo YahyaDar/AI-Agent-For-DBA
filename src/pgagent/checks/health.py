@@ -1,8 +1,10 @@
 from pgagent.config import settings as s
+from pgagent.policy.catalog import is_maintenance_query
 from pgagent.schemas import Finding, FindingType
 from pgagent.tools.pg import (
     get_activity,
     get_btree_index_stat,
+    get_connection_usage,
     get_index_stats,
     get_replication,
     get_table_stats,
@@ -91,6 +93,26 @@ def check_sessions(conn) -> list[Finding]:
             out.append(Finding(type=FindingType.IDLE_IN_TXN, severity="warning", target=f"pid:{r['pid']}",
                                evidence={"pid": r["pid"], "app": r["application_name"], "user": r["usename"],
                                          "idle_s": round(r["state_age_s"], 1), "xact_age_s": round(r["xact_age_s"] or 0, 1)}))
+        if (
+            r["state"] == "active"
+            and not r.get("is_superuser", False)
+            and not (r.get("application_name") or "").startswith("pgagent")
+            and (r["query_age_s"] or 0) >= s.runaway_query_seconds
+            and not is_maintenance_query(r.get("query"))
+        ):
+            q_age = round(r["query_age_s"], 1)
+            out.append(Finding(
+                type=FindingType.RUNAWAY_QUERY,
+                severity="critical" if r["query_age_s"] >= s.runaway_query_seconds * 2 else "warning",
+                target=f"pid:{r['pid']}",
+                evidence={
+                    "pid": r["pid"],
+                    "app": r["application_name"],
+                    "user": r["usename"],
+                    "query_age_s": q_age,
+                    "query": (r.get("query") or "")[:200],
+                },
+            ))
     # lock waits: one finding per root blocker
     waiting = [r for r in rows if r["wait_event_type"] == "Lock" and (r["query_age_s"] or 0) >= s.lock_wait_seconds]
     blockers: dict[int, list[dict]] = {}
@@ -102,6 +124,51 @@ def check_sessions(conn) -> list[Finding]:
                            target=f"pid:{pid}",
                            evidence={"blocker_pid": pid, "waiters": len(ws),
                                      "max_wait_s": round(max(w["query_age_s"] for w in ws), 1)}))
+
+    usage = get_connection_usage(conn)
+    if usage and usage.get("max_conns"):
+        active_conns = usage["active_conns"]
+        max_conns = usage["max_conns"]
+        usage_ratio = round(active_conns / max_conns, 3)
+        if active_conns / max_conns >= s.conn_usage_ratio:
+            eligible = [
+                r for r in rows
+                if r["state"] == "idle"
+                and not r.get("is_superuser", False)
+                and not (r.get("application_name") or "").startswith("pgagent")
+                and (r.get("application_name") or "") in s.killable_idle_apps
+                and (r["state_age_s"] or 0) >= s.idle_conn_seconds
+            ]
+            eligible.sort(key=lambda r: r["state_age_s"] or 0, reverse=True)
+            if eligible:
+                severity = "critical" if active_conns / max_conns >= 0.9 else "warning"
+                for r in eligible:
+                    out.append(Finding(
+                        type=FindingType.CONN_EXHAUSTION,
+                        severity=severity,
+                        target=f"pid:{r['pid']}",
+                        evidence={
+                            "pid": r["pid"],
+                            "app": r["application_name"],
+                            "user": r["usename"],
+                            "idle_s": round(r["state_age_s"], 1),
+                            "active_conns": active_conns,
+                            "max_conns": max_conns,
+                            "usage_ratio": usage_ratio,
+                        },
+                    ))
+            else:
+                out.append(Finding(
+                    type=FindingType.CONN_EXHAUSTION,
+                    severity="critical",
+                    target="cluster:connections",
+                    evidence={
+                        "active_conns": active_conns,
+                        "max_conns": max_conns,
+                        "usage_ratio": usage_ratio,
+                        "eligible_idle_count": 0,
+                    },
+                ))
     return out
 
 def check_replication(conn) -> list[Finding]:

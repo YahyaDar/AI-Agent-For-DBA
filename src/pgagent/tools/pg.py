@@ -41,18 +41,27 @@ def get_btree_index_stat(conn, index_oid: int) -> dict | None:
 
 def get_activity(conn) -> list[dict]:
     return conn.execute("""
-        SELECT pid, usename, application_name, state, wait_event_type, wait_event,
-               EXTRACT(EPOCH FROM now() - xact_start)::float8   AS xact_age_s,
-               EXTRACT(EPOCH FROM now() - state_change)::float8 AS state_age_s,
-               EXTRACT(EPOCH FROM now() - query_start)::float8  AS query_age_s,
-               pg_blocking_pids(pid) AS blocked_by,
-               left(query, 200) AS query
-        FROM pg_stat_activity
-        WHERE backend_type = 'client backend'
-          AND datname = current_database()
-          AND pid <> pg_backend_pid()
-          AND application_name NOT LIKE 'pgagent%%'
+        SELECT a.pid, a.usename, a.application_name, a.state, a.wait_event_type, a.wait_event,
+               COALESCE(r.rolsuper, false) AS is_superuser,
+               EXTRACT(EPOCH FROM now() - a.xact_start)::float8   AS xact_age_s,
+               EXTRACT(EPOCH FROM now() - a.state_change)::float8 AS state_age_s,
+               EXTRACT(EPOCH FROM now() - a.query_start)::float8  AS query_age_s,
+               pg_blocking_pids(a.pid) AS blocked_by,
+               left(a.query, 200) AS query
+        FROM pg_stat_activity a
+        LEFT JOIN pg_roles r ON r.rolname = a.usename
+        WHERE a.backend_type = 'client backend'
+          AND a.datname = current_database()
+          AND a.pid <> pg_backend_pid()
+          AND a.application_name NOT LIKE 'pgagent%%'
     """).fetchall()
+
+def get_connection_usage(conn) -> dict | None:
+    row = conn.execute("""
+        SELECT (SELECT count(*)::int FROM pg_stat_activity WHERE backend_type = 'client backend') AS active_conns,
+               current_setting('max_connections')::int AS max_conns
+    """).fetchone()
+    return dict(row) if row else None
 
 def get_replication(conn) -> list[dict]:
     return conn.execute("""

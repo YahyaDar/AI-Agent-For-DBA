@@ -5,7 +5,7 @@ from pglast import parse_sql
 from psycopg import sql
 
 from pgagent.config import settings
-from pgagent.policy.catalog import CATALOG, PidParams, TableParams
+from pgagent.policy.catalog import CATALOG, PG_MAINTENANCE_QUERY_PATTERN, PidParams, TableParams
 from pgagent.schemas import ActionId, ExecutionResult, ProposedAction
 
 EXPECTED_STMT = {
@@ -14,6 +14,8 @@ EXPECTED_STMT = {
     ActionId.REINDEX_CONCURRENTLY: "ReindexStmt",
     ActionId.TERMINATE_BACKEND: "SelectStmt",
     ActionId.VACUUM_FREEZE: "VacuumStmt",
+    ActionId.TERMINATE_IDLE_CONN: "SelectStmt",
+    ActionId.CANCEL_BACKEND: "SelectStmt",
 }
 
 
@@ -28,6 +30,52 @@ def build_sql(action: ProposedAction, conn) -> str:
                 ActionId.VACUUM_FREEZE: "VACUUM (FREEZE) {}"}[action.action_id]
         return sql.SQL(tmpl).format(ident).as_string(conn)
     assert isinstance(p, PidParams)
+    if action.action_id == ActionId.TERMINATE_IDLE_CONN:
+        if not settings.killable_idle_apps:
+            app_pred = sql.SQL("FALSE")
+        else:
+            apps = sql.SQL(", ").join(sql.Literal(a) for a in settings.killable_idle_apps)
+            app_pred = sql.SQL("a.application_name IN ({})").format(apps)
+        stmt = sql.SQL(
+            "SELECT pg_terminate_backend(a.pid) "
+            "FROM pg_stat_activity a "
+            "JOIN pg_roles r ON r.rolname = a.usename "
+            "WHERE a.pid = {pid} "
+            "AND a.backend_type = 'client backend' "
+            "AND a.state = 'idle' "
+            "AND a.state_change < now() - make_interval(secs => {idle_s}) "
+            "AND a.application_name NOT LIKE 'pgagent%' "
+            "AND NOT r.rolsuper "
+            "AND {app_pred} "
+            "AND ("
+            "  SELECT count(*)::float8 / NULLIF(current_setting('max_connections')::float8, 0) "
+            "  FROM pg_stat_activity WHERE backend_type = 'client backend'"
+            ") >= {ratio}"
+        ).format(
+            pid=sql.Literal(int(p.pid)),
+            idle_s=sql.Literal(int(settings.idle_conn_seconds)),
+            app_pred=app_pred,
+            ratio=sql.Literal(float(settings.conn_usage_ratio)),
+        )
+        return stmt.as_string(conn)
+    if action.action_id == ActionId.CANCEL_BACKEND:
+        stmt = sql.SQL(
+            "SELECT pg_cancel_backend(a.pid) "
+            "FROM pg_stat_activity a "
+            "JOIN pg_roles r ON r.rolname = a.usename "
+            "WHERE a.pid = {pid} "
+            "AND a.backend_type = 'client backend' "
+            "AND a.state = 'active' "
+            "AND a.query_start < now() - make_interval(secs => {run_s}) "
+            "AND a.application_name NOT LIKE 'pgagent%' "
+            "AND NOT r.rolsuper "
+            "AND COALESCE(a.query, '') !~* {maint_re}"
+        ).format(
+            pid=sql.Literal(int(p.pid)),
+            run_s=sql.Literal(int(settings.runaway_query_seconds)),
+            maint_re=sql.Literal(PG_MAINTENANCE_QUERY_PATTERN),
+        )
+        return stmt.as_string(conn)
     # check and kill in ONE statement: only kills if still eligible at this instant
     cond = (f"pid = {int(p.pid)} AND backend_type = 'client backend' "
             f"AND state = 'idle in transaction' "
@@ -69,6 +117,7 @@ def snapshot(action: ProposedAction, ro) -> dict:
         "backend_xid IS NOT NULL AS has_xid, "
         "EXTRACT(EPOCH FROM now() - xact_start)::float8 AS xact_age_s, "
         "EXTRACT(EPOCH FROM now() - state_change)::float8 AS idle_s, "
+        "EXTRACT(EPOCH FROM now() - query_start)::float8 AS query_age_s, "
         "left(query, 200) AS last_query FROM pg_stat_activity WHERE pid=%s::int", (p.pid,)).fetchone()
     direct = ro.execute("SELECT count(*) AS n FROM pg_stat_activity "
                         "WHERE %s::int = ANY(pg_blocking_pids(pid))", (p.pid,)).fetchone()["n"]
@@ -166,6 +215,23 @@ def verify_postcondition(
                     "error": f"postcondition failed: index size grew ({before_idx_sz} -> {after_idx_sz})",
                 }
             )
+    elif aid == ActionId.CANCEL_BACKEND:
+        after_exists = after.get("exists", False)
+        after_state = after.get("state")
+        if (
+            after_exists
+            and after_state == "active"
+            and after.get("last_query") == before.get("last_query")
+        ):
+            return result.model_copy(
+                update={
+                    "status": "failed",
+                    "error": (
+                        f"postcondition failed: backend pid={action.params.get('pid')} "
+                        f"still active running the same query"
+                    ),
+                }
+            )
     elif isinstance(CATALOG.get(aid).params if CATALOG.get(aid) else None, type) and issubclass(
         CATALOG[aid].params, PidParams
     ):
@@ -197,11 +263,15 @@ def execute(action: ProposedAction) -> ExecutionResult:
         t0 = time.monotonic()
         try:
             cur = conn.execute(sql_text)
-            if action.action_id == ActionId.TERMINATE_BACKEND:
+            if action.action_id in (
+                ActionId.TERMINATE_BACKEND,
+                ActionId.TERMINATE_IDLE_CONN,
+                ActionId.CANCEL_BACKEND,
+            ):
                 row = cur.fetchone()
                 if row is None or row[0] is False:
                     return ExecutionResult(status="failed", sql_executed=sql_text,
-                                           error="session no longer eligible (state changed before kill)")
+                                           error="session no longer eligible (state changed before signal)")
             return ExecutionResult(status="success", sql_executed=sql_text,
                                    duration_ms=int((time.monotonic() - t0) * 1000))
         except Exception as e:

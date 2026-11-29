@@ -39,6 +39,15 @@ def propose(f: Finding) -> ProposedAction | None:
     if f.type == FindingType.IDLE_IN_TXN:
         return ProposedAction(finding_id=f.id, action_id=ActionId.TERMINATE_BACKEND, proposed_by="rules",
                               params={"pid": f.evidence["pid"]}, rationale="long idle-in-transaction session")
+    if f.type == FindingType.CONN_EXHAUSTION:
+        pid = f.evidence.get("pid")
+        if pid is None:
+            return None
+        return ProposedAction(finding_id=f.id, action_id=ActionId.TERMINATE_IDLE_CONN, proposed_by="rules",
+                              params={"pid": pid}, rationale="reclaim allowlisted idle connection under pressure")
+    if f.type == FindingType.RUNAWAY_QUERY:
+        return ProposedAction(finding_id=f.id, action_id=ActionId.CANCEL_BACKEND, proposed_by="rules",
+                              params={"pid": f.evidence["pid"]}, rationale="cancel long-running active query")
     return None
 
 

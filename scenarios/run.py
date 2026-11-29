@@ -8,6 +8,8 @@ NAMES = [
     "replication_lag",
     "xid_wraparound",
     "index_bloat",
+    "conn_exhaustion",
+    "runaway_query",
 ]
 
 def main():

@@ -27,6 +27,12 @@ class Settings(BaseSettings):
     xid_age_emergency: int = 200_000_000
     index_bloat_ratio: float = 0.3
     index_bloat_min_bytes: int = 1_048_576
+    conn_usage_ratio: float = 0.8
+    idle_conn_seconds: int = 300
+    killable_idle_apps: list[str] = Field(
+        default_factory=lambda: ["scenario_idle_conn", "workload_chaos", "bluebox_app"]
+    )
+    runaway_query_seconds: int = 60
 
     # policy
     max_actions_per_hour: int = 20
@@ -37,6 +43,8 @@ class Settings(BaseSettings):
             "reindex_concurrently": 5,
             "terminate_backend": 5,
             "vacuum_freeze": 5,
+            "terminate_idle_conn": 5,
+            "cancel_backend": 5,
         }
     )
     reindex_max_bytes: int = 1_000_000_000

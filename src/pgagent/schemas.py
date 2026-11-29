@@ -25,6 +25,8 @@ class FindingType(StrEnum):
     REPLICATION_LAG = "replication_lag"
     DEADLOCK = "deadlock"
     XID_WRAPAROUND = "xid_wraparound"
+    CONN_EXHAUSTION = "conn_exhaustion"
+    RUNAWAY_QUERY = "runaway_query"
 
 class ActionId(StrEnum):                            # the whitelist; grows in step 5
     ANALYZE_TABLE = "analyze_table"
@@ -32,6 +34,8 @@ class ActionId(StrEnum):                            # the whitelist; grows in st
     REINDEX_CONCURRENTLY = "reindex_concurrently"
     TERMINATE_BACKEND = "terminate_backend"
     VACUUM_FREEZE = "vacuum_freeze"
+    TERMINATE_IDLE_CONN = "terminate_idle_conn"
+    CANCEL_BACKEND = "cancel_backend"
 
 class Finding(Strict):
     id: UUID = Field(default_factory=uuid4)
