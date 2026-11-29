@@ -1,20 +1,9 @@
-from contextlib import contextmanager
-
 from pgagent.schemas import AuditRecord, Finding
-from pgagent.tools.db import store_conn
-
-
-@contextmanager
-def _get_store(store=None):
-    if store is not None:
-        yield store
-    else:
-        with store_conn() as c:
-            yield c
+from pgagent.tools.db import use_store
 
 
 def record(rec: AuditRecord, store=None) -> None:
-    with _get_store(store) as c:
+    with use_store(store) as c:
         c.execute(
             "INSERT INTO agent.audit (id, ts, finding_type, target, action_id, verdict, tier, status, record) "
             "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb)",
@@ -33,7 +22,7 @@ def record(rec: AuditRecord, store=None) -> None:
 
 
 def seen_recently(store, f: Finding, seconds: int) -> bool:
-    with _get_store(store) as c:
+    with use_store(store) as c:
         return (
             c.execute(
                 "SELECT 1 FROM agent.audit WHERE finding_type=%s AND target=%s "
@@ -46,7 +35,7 @@ def seen_recently(store, f: Finding, seconds: int) -> bool:
 
 
 def count_executed_last_hour(store=None, action_id: str | None = None) -> int:
-    with _get_store(store) as c:
+    with use_store(store) as c:
         if action_id is not None:
             return c.execute(
                 "SELECT count(*) AS n FROM agent.audit "
@@ -60,9 +49,41 @@ def count_executed_last_hour(store=None, action_id: str | None = None) -> int:
 
 
 def list_recent(store=None, n: int = 20) -> list[dict]:
-    with _get_store(store) as c:
+    with use_store(store) as c:
         return c.execute(
             "SELECT ts, finding_type, target, action_id, verdict, tier, status, "
             "record->'decision'->'reasons' AS reasons FROM agent.audit ORDER BY ts DESC LIMIT %s",
+            (n,),
+        ).fetchall()
+
+
+def list_escalations(store=None, n: int = 20, *, open_only: bool = True) -> list[dict]:
+    open_clause = (
+        "AND NOT EXISTS ("
+        "SELECT 1 FROM agent.incidents i "
+        "WHERE i.finding_id = (a.record->'finding'->>'id')::uuid "
+        "AND i.confirmed = TRUE "
+        "AND i.outcome = 'resolved'"
+        ") "
+        if open_only
+        else ""
+    )
+    with use_store(store) as c:
+        return c.execute(
+            "SELECT a.id AS audit_id, "
+            "a.record->'finding'->>'id' AS finding_id, "
+            "a.ts, "
+            "a.finding_type, "
+            "a.record->'finding'->>'severity' AS severity, "
+            "a.target, "
+            "a.action_id, "
+            "a.tier, "
+            "a.record->'decision'->'reasons' AS reasons, "
+            "a.record->'finding'->'evidence' AS evidence "
+            "FROM agent.audit a "
+            "WHERE a.verdict = 'escalate' "
+            f"{open_clause}"
+            "ORDER BY a.ts DESC "
+            "LIMIT %s",
             (n,),
         ).fetchall()

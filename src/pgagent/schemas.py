@@ -92,6 +92,23 @@ class AuditRecord(Strict):
     result: ExecutionResult | None = None           # None if denied/escalated
     agent_trace: list[dict[str, Any]] = []          # LLM calls/reasoning, if any
 
+class IncidentOutcome(StrEnum):
+    RESOLVED = "resolved"
+    FALSE_POSITIVE = "false_positive"
+
+
+class Chunk(Strict):
+    id: str
+    source_type: Literal["runbook", "doc", "adr", "incident_memory"]
+    title: str
+    content: str                                    # explicitly wrapped untrusted data context
+    score: float
+    topic_tags: list[str] = Field(default_factory=list)
+    pg_version: str = "17"
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    untrusted: Literal[True] = True
+
+
 class DiagnosisReport(Strict):
     question: str
     root_cause: str | None                          # None when falling back to raw evidence

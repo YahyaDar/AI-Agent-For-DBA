@@ -3,10 +3,11 @@ from datetime import datetime
 
 from apscheduler.schedulers.blocking import BlockingScheduler
 
-from pgagent.audit.store import list_recent
+from pgagent.audit.store import list_escalations, list_recent
 from pgagent.checks import run_all_checks
 from pgagent.config import settings
 from pgagent.healer import reset_autovacuum, run_cycle
+from pgagent.rag import seed_knowledge_base
 from pgagent.schemas import Verdict
 from pgagent.tools.db import ro_conn, store_conn
 
@@ -22,9 +23,14 @@ def main():
     r.add_argument("--dry-run", action="store_true")
     a = sub.add_parser("audit", help="show recent audit records")
     a.add_argument("-n", type=int, default=20)
+    e = sub.add_parser("escalations", help="list recent/open escalated incidents ready for on-demand diagnosis")
+    e.add_argument("-n", type=int, default=20)
+    e.add_argument("--all", dest="include_resolved", action="store_true",
+                   help="include escalations already confirmed as resolved in Incident Memory")
     ra = sub.add_parser("reset-autovacuum", help="revert per-table autovacuum tuning to cluster defaults")
     ra.add_argument("target", help="target table in schema.table format")
     ra.add_argument("--dry-run", action="store_true")
+    sub.add_parser("seed-kb", help="seed curated PostgreSQL runbooks into appdb.agent.kb_chunks")
     args = p.parse_args()
 
     if getattr(args, "dry_run", False):
@@ -52,10 +58,24 @@ def main():
             for r_ in list_recent(c, args.n):
                 print(f"{r_['ts']:%H:%M:%S} {r_['verdict']:8} {r_['tier']:6} {r_['finding_type']:16} "
                       f"{r_['target']:26} {r_['action_id'] or '-'!s:22} {r_['status'] or '-'}  {r_['reasons']}")
+    elif args.cmd == "escalations":
+        with store_conn() as c:
+            rows = list_escalations(c, args.n, open_only=not args.include_resolved)
+        for r_ in rows:
+            reasons = "; ".join(r_["reasons"]) if isinstance(r_["reasons"], list) else str(r_["reasons"] or "-")
+            print(
+                f"{r_['ts']:%Y-%m-%d %H:%M:%S} {r_['tier']:6} {r_['finding_type']:26} "
+                f"{r_['target']:28} finding_id={r_['finding_id']}  {reasons}  "
+                f"-> pgagent diagnose --finding-id {r_['finding_id']}"
+            )
+        print(f"{len(rows)} escalation(s)")
     elif args.cmd == "reset-autovacuum":
         rec = reset_autovacuum(args.target)
         if rec.decision.verdict != Verdict.ALLOW or (rec.result and rec.result.status == "failed"):
             raise SystemExit(1)
+    elif args.cmd == "seed-kb":
+        count = seed_knowledge_base()
+        print(f"seeded {count} knowledge base chunk(s) into appdb.agent.kb_chunks")
 
 if __name__ == "__main__":
     main()

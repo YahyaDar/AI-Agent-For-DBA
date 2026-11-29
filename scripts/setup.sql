@@ -74,6 +74,59 @@ CREATE TRIGGER audit_no_mod BEFORE UPDATE OR DELETE ON agent.audit
 GRANT USAGE ON SCHEMA agent TO agent_store;
 GRANT INSERT, SELECT ON agent.audit TO agent_store;
 
+-- RAG Knowledge Base (pgvector) & Incident Memory tables
+CREATE TABLE IF NOT EXISTS agent.kb_chunks (
+  id          uuid PRIMARY KEY,
+  source_key  text NOT NULL UNIQUE,
+  source_type text NOT NULL CHECK (source_type IN ('runbook', 'doc', 'adr')),
+  title       text NOT NULL,
+  content     text NOT NULL,
+  topic_tags  text[] NOT NULL DEFAULT '{}',
+  pg_version  text NOT NULL DEFAULT '17',
+  metadata    jsonb NOT NULL DEFAULT '{}'::jsonb,
+  embedding   vector(384) NOT NULL,
+  created_at  timestamptz NOT NULL DEFAULT now(),
+  updated_at  timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS kb_chunks_embedding_hnsw_idx
+  ON agent.kb_chunks USING hnsw (embedding vector_cosine_ops);
+CREATE INDEX IF NOT EXISTS kb_chunks_topic_tags_gin_idx
+  ON agent.kb_chunks USING gin (topic_tags);
+CREATE INDEX IF NOT EXISTS kb_chunks_source_type_idx
+  ON agent.kb_chunks (source_type);
+
+CREATE TABLE IF NOT EXISTS agent.incidents (
+  id                uuid PRIMARY KEY,
+  finding_id        uuid,
+  finding_type      text NOT NULL,
+  target            text NOT NULL,
+  title             text NOT NULL,
+  diagnosis_summary text NOT NULL,
+  remediation       text NOT NULL,
+  outcome           text CHECK (outcome IS NULL OR outcome IN ('resolved', 'false_positive')),
+  confirmed         boolean NOT NULL DEFAULT false,
+  confirmed_by      text,
+  confirmed_at      timestamptz,
+  topic_tags        text[] NOT NULL DEFAULT '{}',
+  pg_version        text NOT NULL DEFAULT '17',
+  metadata          jsonb NOT NULL DEFAULT '{}'::jsonb,
+  embedding         vector(384) NOT NULL,
+  created_at        timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT incidents_confirmed_requires_outcome
+    CHECK (NOT confirmed OR (outcome IS NOT NULL AND confirmed_by IS NOT NULL))
+);
+DROP INDEX IF EXISTS agent.incidents_embedding_hnsw_idx;
+CREATE INDEX incidents_embedding_hnsw_idx
+  ON agent.incidents USING hnsw (embedding vector_cosine_ops)
+  WHERE confirmed = true AND outcome IS NOT NULL AND confirmed_by IS NOT NULL;
+CREATE INDEX IF NOT EXISTS incidents_confirmed_idx
+  ON agent.incidents (confirmed) WHERE confirmed = true;
+CREATE INDEX IF NOT EXISTS incidents_finding_type_idx
+  ON agent.incidents (finding_type);
+
+GRANT SELECT, INSERT, UPDATE ON agent.kb_chunks TO agent_store;
+GRANT SELECT, INSERT, UPDATE ON agent.incidents TO agent_store;
+
 -- agent_ro does NOT need access to agent.audit (verified by pure/lab test suite)
 
 -- 3. BLUEBOX SETUP
