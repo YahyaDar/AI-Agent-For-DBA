@@ -12,7 +12,13 @@ class Settings(BaseSettings):
     # Store database connection (appdb)
     store_dsn: str = "postgresql://agent_store:agent_store_pw@localhost:5432/appdb"
     llm_api_key: str = ""
-    llm_model: str = ""
+    openrouter_api_key: str = ""
+    llm_model: str = "openrouter/free"
+    openrouter_base_url: str = "https://openrouter.ai/api/v1/chat/completions"
+    copilot_samples: int = 3
+    copilot_confidence_threshold: float = 0.6
+    copilot_timeout_s: float = 30.0
+    copilot_rag_top_k: int = 5
 
     # detector thresholds
     bloat_dead_ratio: float = 0.2

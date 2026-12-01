@@ -19,6 +19,16 @@ def store_conn() -> psycopg.Connection:
 
 
 @contextmanager
+def use_ro(ro=None):
+    """Yield an injected read-only connection or open a scoped ro_conn()."""
+    if ro is not None:
+        yield ro
+    else:
+        with ro_conn() as c:
+            yield c
+
+
+@contextmanager
 def use_store(store=None):
     """Yield an injected store connection or open a scoped store_conn()."""
     if store is not None:

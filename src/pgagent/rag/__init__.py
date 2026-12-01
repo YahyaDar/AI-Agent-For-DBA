@@ -1,4 +1,4 @@
-from pgagent.rag.context import wrap_untrusted_context
+from pgagent.rag.context import unwrap_untrusted_context, wrap_untrusted_context
 from pgagent.rag.embeddings import (
     EMBEDDING_DIM,
     Embedder,
@@ -27,5 +27,6 @@ __all__ = [
     "record_incident",
     "retrieve",
     "seed_knowledge_base",
+    "unwrap_untrusted_context",
     "wrap_untrusted_context",
 ]

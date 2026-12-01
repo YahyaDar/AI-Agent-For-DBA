@@ -1,4 +1,9 @@
-from pgagent.schemas import AuditRecord, Finding
+import json
+from datetime import UTC, datetime
+from typing import Any
+from uuid import UUID, uuid4
+
+from pgagent.schemas import AuditRecord, DiagnosisReport, Finding
 from pgagent.tools.db import use_store
 
 
@@ -84,6 +89,75 @@ def list_escalations(store=None, n: int = 20, *, open_only: bool = True) -> list
             "WHERE a.verdict = 'escalate' "
             f"{open_clause}"
             "ORDER BY a.ts DESC "
+            "LIMIT %s",
+            (n,),
+        ).fetchall()
+
+
+def get_finding_audit(finding_id: UUID | str, store=None) -> AuditRecord | None:
+    """Load the most recent AuditRecord associated with a given finding UUID."""
+    parsed_id = UUID(str(finding_id))
+    with use_store(store) as c:
+        row = c.execute(
+            "SELECT record FROM agent.audit "
+            "WHERE (record->'finding'->>'id')::uuid = %s "
+            "ORDER BY ts DESC "
+            "LIMIT 1",
+            (parsed_id,),
+        ).fetchone()
+    if not row:
+        return None
+    raw = row["record"]
+    if isinstance(raw, str):
+        return AuditRecord.model_validate_json(raw)
+    return AuditRecord.model_validate(raw)
+
+
+def record_diagnosis(
+    report: DiagnosisReport,
+    *,
+    finding_id: UUID | str | None = None,
+    live_snapshot: dict[str, Any] | None = None,
+    trace: list[dict[str, Any]] | None = None,
+    store=None,
+) -> UUID:
+    """Persist an Advisory Copilot diagnosis report and execution trace in appdb.agent.diagnoses."""
+    diag_id = uuid4()
+    ts = datetime.now(UTC)
+    parsed_finding_id = UUID(str(finding_id)) if finding_id is not None else None
+    with use_store(store) as c:
+        c.execute(
+            "INSERT INTO agent.diagnoses "
+            "(id, ts, finding_id, question, root_cause, confidence, samples_agreeing, "
+            " samples_total, critic_passed, fallback_used, report, live_snapshot, trace) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s::jsonb)",
+            (
+                diag_id,
+                ts,
+                parsed_finding_id,
+                report.question,
+                report.root_cause,
+                report.confidence,
+                report.samples_agreeing,
+                report.samples_total,
+                report.critic_passed,
+                report.fallback_used,
+                report.model_dump_json(),
+                json.dumps(live_snapshot or {}, default=str),
+                json.dumps(trace or [], default=str),
+            ),
+        )
+    return diag_id
+
+
+def list_diagnoses(store=None, n: int = 20) -> list[dict]:
+    """List recent Advisory Copilot diagnosis records ordered newest first."""
+    with use_store(store) as c:
+        return c.execute(
+            "SELECT id, ts, finding_id, question, root_cause, confidence, "
+            "samples_agreeing, samples_total, critic_passed, fallback_used "
+            "FROM agent.diagnoses "
+            "ORDER BY ts DESC "
             "LIMIT %s",
             (n,),
         ).fetchall()

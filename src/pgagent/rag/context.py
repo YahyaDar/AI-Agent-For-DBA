@@ -3,6 +3,10 @@ from __future__ import annotations
 import re
 
 _UNTRUSTED_TAG_RE = re.compile(r"<\s*/?\s*untrusted_data\b[^>]*>", re.IGNORECASE)
+_UNTRUSTED_WRAPPER_RE = re.compile(
+    r"^\s*<untrusted_data[^>]*>\s*(?:\[UNTRUSTED[^\n]*\]\s*)?(.*?)\s*</untrusted_data>\s*$",
+    re.DOTALL | re.IGNORECASE,
+)
 
 
 def _escape_attr(value: str) -> str:
@@ -39,3 +43,11 @@ def wrap_untrusted_context(
         f"{safe_body}\n"
         f"</untrusted_data>"
     )
+
+
+def unwrap_untrusted_context(content: str) -> str:
+    """Extract the inner text body from a <untrusted_data> wrapper for safe display."""
+    match = _UNTRUSTED_WRAPPER_RE.match(content)
+    if match:
+        return match.group(1).strip()
+    return content.strip()
