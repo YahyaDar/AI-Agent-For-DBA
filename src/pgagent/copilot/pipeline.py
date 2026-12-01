@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
@@ -17,7 +18,7 @@ from pgagent.copilot.critic import critique_diagnosis
 from pgagent.copilot.voting import CopilotSample, aggregate_samples
 from pgagent.rag import retrieve
 from pgagent.rag.context import unwrap_untrusted_context, wrap_untrusted_context
-from pgagent.schemas import AuditRecord, Chunk, DiagnosisReport
+from pgagent.schemas import AuditRecord, Chunk, DiagnosisReport, Finding
 from pgagent.tools.db import use_ro, use_store
 from pgagent.tools.pg import (
     explain_query,
@@ -36,6 +37,29 @@ class EscalatedStatus(StrEnum):
     STILL_ACTIVE = "still_active"
     SHIFTED_TARGET = "shifted_target"
     SHIFTED_OR_RESOLVED = "shifted_or_resolved"
+
+
+def classify_escalated_status(
+    finding_type: str,
+    target: str,
+    active_findings: Sequence[Finding],
+) -> tuple[EscalatedStatus, Finding | None, list[str]]:
+    """Classify an escalated (finding_type, target) against current live findings."""
+    live_match: Finding | None = None
+    same_type_targets: list[str] = []
+    for f in active_findings:
+        if f.type.value != finding_type:
+            continue
+        if f.target not in same_type_targets:
+            same_type_targets.append(f.target)
+        if f.target == target and live_match is None:
+            live_match = f
+
+    if live_match is not None:
+        return EscalatedStatus.STILL_ACTIVE, live_match, same_type_targets
+    if same_type_targets:
+        return EscalatedStatus.SHIFTED_TARGET, None, same_type_targets
+    return EscalatedStatus.SHIFTED_OR_RESOLVED, None, []
 
 
 _STATUS_DESCRIPTIONS = {
@@ -130,16 +154,7 @@ def collect_live_snapshot(ro, *, audit_rec: AuditRecord | None = None) -> dict[s
 
     if audit_rec is not None:
         esc_f = audit_rec.finding
-        still_active = any(
-            f.type == esc_f.type and f.target == esc_f.target for f in active_findings
-        )
-        same_type_active = any(f.type == esc_f.type for f in active_findings)
-        if still_active:
-            status = EscalatedStatus.STILL_ACTIVE
-        elif same_type_active:
-            status = EscalatedStatus.SHIFTED_TARGET
-        else:
-            status = EscalatedStatus.SHIFTED_OR_RESOLVED
+        status, _, _ = classify_escalated_status(esc_f.type.value, esc_f.target, active_findings)
 
         snapshot["escalated_finding"] = {
             "audit_id": str(audit_rec.id),

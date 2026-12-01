@@ -62,6 +62,22 @@ def list_recent(store=None, n: int = 20) -> list[dict]:
         ).fetchall()
 
 
+def _parse_audit_record(raw: object) -> AuditRecord:
+    if isinstance(raw, str):
+        return AuditRecord.model_validate_json(raw)
+    return AuditRecord.model_validate(raw)
+
+
+def list_recent_records(store=None, n: int = 20) -> list[AuditRecord]:
+    """Return recent full AuditRecord entries from appdb.agent.audit ordered newest first."""
+    with use_store(store) as c:
+        rows = c.execute(
+            "SELECT record FROM agent.audit ORDER BY ts DESC LIMIT %s",
+            (n,),
+        ).fetchall()
+    return [_parse_audit_record(row["record"]) for row in rows]
+
+
 def list_escalations(store=None, n: int = 20, *, open_only: bool = True) -> list[dict]:
     open_clause = (
         "AND NOT EXISTS ("
@@ -107,10 +123,7 @@ def get_finding_audit(finding_id: UUID | str, store=None) -> AuditRecord | None:
         ).fetchone()
     if not row:
         return None
-    raw = row["record"]
-    if isinstance(raw, str):
-        return AuditRecord.model_validate_json(raw)
-    return AuditRecord.model_validate(raw)
+    return _parse_audit_record(row["record"])
 
 
 def record_diagnosis(
