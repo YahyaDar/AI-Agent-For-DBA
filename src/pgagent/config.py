@@ -1,4 +1,4 @@
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -19,6 +19,13 @@ class Settings(BaseSettings):
     copilot_confidence_threshold: float = 0.6
     copilot_timeout_s: float = 30.0
     copilot_rag_top_k: int = 5
+
+    @field_validator("llm_model", mode="before")
+    @classmethod
+    def _default_blank_llm_model(cls, value: object) -> object:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return "openrouter/free"
+        return value
 
     # detector thresholds
     bloat_dead_ratio: float = 0.2

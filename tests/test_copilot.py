@@ -153,9 +153,11 @@ def test_openrouter_client_calls_openrouter_free_and_handles_rate_limit(monkeypa
     from pgagent.config import Settings
     from pgagent.copilot.client import LLMUnavailableError, OpenRouterClient
 
-    s = Settings()
+    s = Settings(_env_file=None)
     assert s.llm_model == "openrouter/free"
     assert s.openrouter_base_url == "https://openrouter.ai/api/v1/chat/completions"
+    # Blank LLM_MODEL env/dotenv value still defaults to openrouter/free
+    assert Settings(_env_file=None, llm_model="").llm_model == "openrouter/free"
 
     captured_req = {}
 
