@@ -127,6 +127,34 @@ CREATE INDEX IF NOT EXISTS incidents_finding_type_idx
 GRANT SELECT, INSERT, UPDATE ON agent.kb_chunks TO agent_store;
 GRANT SELECT, INSERT, UPDATE ON agent.incidents TO agent_store;
 
+-- Advisory Copilot diagnosis trace log (append-only)
+CREATE TABLE IF NOT EXISTS agent.diagnoses (
+  id               uuid PRIMARY KEY,
+  ts               timestamptz NOT NULL DEFAULT now(),
+  finding_id       uuid,
+  question         text NOT NULL,
+  root_cause       text,
+  confidence       double precision NOT NULL CHECK (confidence >= 0 AND confidence <= 1),
+  samples_agreeing integer NOT NULL DEFAULT 0,
+  samples_total    integer NOT NULL DEFAULT 0,
+  critic_passed    boolean,
+  fallback_used    boolean NOT NULL DEFAULT false,
+  report           jsonb NOT NULL,
+  live_snapshot    jsonb NOT NULL DEFAULT '{}'::jsonb,
+  trace            jsonb NOT NULL DEFAULT '[]'::jsonb
+);
+CREATE INDEX IF NOT EXISTS diagnoses_ts_idx ON agent.diagnoses (ts DESC);
+CREATE INDEX IF NOT EXISTS diagnoses_finding_id_idx ON agent.diagnoses (finding_id) WHERE finding_id IS NOT NULL;
+
+CREATE OR REPLACE FUNCTION agent.diagnoses_immutable() RETURNS trigger AS $$
+BEGIN RAISE EXCEPTION 'agent.diagnoses is append-only'; END $$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS diagnoses_no_mod ON agent.diagnoses;
+CREATE TRIGGER diagnoses_no_mod BEFORE UPDATE OR DELETE ON agent.diagnoses
+  FOR EACH ROW EXECUTE FUNCTION agent.diagnoses_immutable();
+
+GRANT INSERT, SELECT ON agent.diagnoses TO agent_store;
+
 -- agent_ro does NOT need access to agent.audit (verified by pure/lab test suite)
 
 -- 3. BLUEBOX SETUP
