@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import psycopg
 from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request
@@ -22,6 +22,7 @@ from pgagent.api.deps import (
 )
 from pgagent.api.healer_runner import HealerRunner
 from pgagent.api.schemas import (
+    ActiveFindingsSummary,
     ConfigSummary,
     DatabaseConnectivity,
     DiagnoseRequest,
@@ -35,8 +36,13 @@ from pgagent.api.schemas import (
     IncidentConfirmRequest,
     IncidentConfirmResponse,
     IncidentMemoryItem,
+    RateLimitSummary,
     ResetAutovacuumRequest,
     SeedKBResponse,
+    SeverityCounts,
+    SummaryResponse,
+    TierCounts,
+    VerdictBreakdown,
 )
 from pgagent.audit import store as audit_store
 from pgagent.checks import run_all_checks
@@ -72,6 +78,59 @@ def _dsn_identity(dsn: str, *, default_db: str, default_role: str) -> tuple[str,
     return db, role
 
 
+def _dsn_identities(cfg: Settings) -> tuple[tuple[str, str], tuple[str, str]]:
+    return (
+        _dsn_identity(cfg.ro_dsn, default_db="bluebox", default_role="agent_ro"),
+        _dsn_identity(cfg.store_dsn, default_db="appdb", default_role="agent_store"),
+    )
+
+
+def _llm_configured(cfg: Settings) -> bool:
+    return bool((cfg.openrouter_api_key or cfg.llm_api_key).strip())
+
+
+def _overall_status(
+    bluebox_status: DatabaseConnectivity,
+    appdb_status: DatabaseConnectivity,
+) -> Literal["ok", "degraded"]:
+    return "ok" if (bluebox_status.connected and appdb_status.connected) else "degraded"
+
+
+def _probe_conn_identity(
+    conn: Any,
+    *,
+    database: str,
+    role: str,
+) -> DatabaseConnectivity:
+    row = conn.execute(
+        "SELECT current_database() AS database, current_user AS role"
+    ).fetchone()
+    resolved_db = (
+        str(row["database"]) if isinstance(row, dict) and row.get("database") else database
+    )
+    resolved_role = str(row["role"]) if isinstance(row, dict) and row.get("role") else role
+    return DatabaseConnectivity(
+        connected=True,
+        database=resolved_db,
+        role=resolved_role,
+        error=None,
+    )
+
+
+def _probe_error(
+    exc: psycopg.Error,
+    *,
+    database: str,
+    role: str,
+) -> DatabaseConnectivity:
+    return DatabaseConnectivity(
+        connected=False,
+        database=database,
+        role=role,
+        error=str(exc).splitlines()[0] or exc.__class__.__name__,
+    )
+
+
 def _probe_database(
     opener: ConnOpener,
     *,
@@ -80,26 +139,23 @@ def _probe_database(
 ) -> DatabaseConnectivity:
     try:
         with opener() as conn:
-            row = conn.execute(
-                "SELECT current_database() AS database, current_user AS role"
-            ).fetchone()
-        resolved_db = (
-            str(row["database"]) if isinstance(row, dict) and row.get("database") else database
-        )
-        resolved_role = str(row["role"]) if isinstance(row, dict) and row.get("role") else role
-        return DatabaseConnectivity(
-            connected=True,
-            database=resolved_db,
-            role=resolved_role,
-            error=None,
-        )
+            return _probe_conn_identity(conn, database=database, role=role)
     except psycopg.Error as exc:
-        return DatabaseConnectivity(
-            connected=False,
-            database=database,
-            role=role,
-            error=str(exc).splitlines()[0] or exc.__class__.__name__,
-        )
+        return _probe_error(exc, database=database, role=role)
+
+
+def _summarize_active_findings(findings: list[Finding]) -> ActiveFindingsSummary:
+    sev = {"critical": 0, "warning": 0, "info": 0}
+    tier = {RiskTier.LOW.value: 0, RiskTier.MEDIUM.value: 0, RiskTier.HIGH.value: 0}
+    for finding in findings:
+        if finding.severity in sev:
+            sev[finding.severity] += 1
+        tier[healer.finding_tier(finding).value] += 1
+    return ActiveFindingsSummary(
+        total=len(findings),
+        by_severity=SeverityCounts(**sev),
+        by_tier=TierCounts(**tier),
+    )
 
 
 def _enrich_escalations(rows: list[dict[str, Any]], ro: Any) -> list[EscalationItem]:
@@ -132,6 +188,7 @@ def _enrich_escalations(rows: list[dict[str, Any]], ro: Any) -> list[EscalationI
                 live_status=live_status,
                 live_evidence=dict(live_match.evidence) if live_match is not None else None,
                 active_targets=same_type_targets,
+                incident_outcome=row.get("incident_outcome"),
             )
         )
     return items
@@ -167,15 +224,11 @@ def create_app() -> FastAPI:
         open_store: Annotated[ConnOpener, Depends(get_store_opener)],
         cfg: Annotated[Settings, Depends(get_settings)],
     ) -> HealthResponse:
-        ro_db, ro_role = _dsn_identity(cfg.ro_dsn, default_db="bluebox", default_role="agent_ro")
-        store_db, store_role = _dsn_identity(
-            cfg.store_dsn, default_db="appdb", default_role="agent_store"
-        )
+        (ro_db, ro_role), (store_db, store_role) = _dsn_identities(cfg)
         bluebox_status = _probe_database(open_ro, database=ro_db, role=ro_role)
         appdb_status = _probe_database(open_store, database=store_db, role=store_role)
-        overall = "ok" if (bluebox_status.connected and appdb_status.connected) else "degraded"
         return HealthResponse(
-            status=overall,
+            status=_overall_status(bluebox_status, appdb_status),
             bluebox=bluebox_status,
             appdb=appdb_status,
             config=ConfigSummary(
@@ -183,11 +236,65 @@ def create_app() -> FastAPI:
                 cooldown_s=cfg.cooldown_s,
                 max_actions_per_hour=cfg.max_actions_per_hour,
                 llm_model=cfg.llm_model,
-                llm_configured=bool((cfg.openrouter_api_key or cfg.llm_api_key).strip()),
+                llm_configured=_llm_configured(cfg),
                 copilot_samples=cfg.copilot_samples,
                 copilot_confidence_threshold=cfg.copilot_confidence_threshold,
                 copilot_rag_top_k=cfg.copilot_rag_top_k,
             ),
+        )
+
+    @app.get("/summary", response_model=SummaryResponse)
+    def summary(
+        open_ro: Annotated[ConnOpener, Depends(get_ro_opener)],
+        open_store: Annotated[ConnOpener, Depends(get_store_opener)],
+        cfg: Annotated[Settings, Depends(get_settings)],
+        runner: Annotated[HealerRunner, Depends(get_healer_runner)],
+        verdict_window_hours: Annotated[int, Query(ge=1, le=720)] = 24,
+    ) -> SummaryResponse:
+        (ro_db, ro_role), (store_db, store_role) = _dsn_identities(cfg)
+
+        active_findings = ActiveFindingsSummary()
+        try:
+            with open_ro() as ro:
+                probed_bluebox = _probe_conn_identity(ro, database=ro_db, role=ro_role)
+                probed_findings = _summarize_active_findings(run_all_checks(ro))
+            bluebox_status = probed_bluebox
+            active_findings = probed_findings
+        except psycopg.Error as exc:
+            bluebox_status = _probe_error(exc, database=ro_db, role=ro_role)
+
+        open_escalations = 0
+        actions_last_hour = 0
+        recent_verdicts = VerdictBreakdown()
+        try:
+            with open_store() as store:
+                probed_appdb = _probe_conn_identity(store, database=store_db, role=store_role)
+                probed_open_escalations = audit_store.count_open_escalations(store=store)
+                probed_actions_last_hour = audit_store.count_executed_last_hour(store=store)
+                probed_verdicts = VerdictBreakdown(
+                    **audit_store.count_recent_verdicts(store=store, hours=verdict_window_hours)
+                )
+            appdb_status = probed_appdb
+            open_escalations = probed_open_escalations
+            actions_last_hour = probed_actions_last_hour
+            recent_verdicts = probed_verdicts
+        except psycopg.Error as exc:
+            appdb_status = _probe_error(exc, database=store_db, role=store_role)
+
+        return SummaryResponse(
+            status=_overall_status(bluebox_status, appdb_status),
+            bluebox=bluebox_status,
+            appdb=appdb_status,
+            llm_configured=_llm_configured(cfg),
+            llm_model=cfg.llm_model,
+            healer=runner.status().to_summary(),
+            open_escalations=open_escalations,
+            active_findings=active_findings,
+            rate_limit=RateLimitSummary(
+                actions_last_hour=actions_last_hour,
+                max_actions_per_hour=cfg.max_actions_per_hour,
+            ),
+            recent_verdicts=recent_verdicts,
         )
 
     @app.get("/checks", response_model=list[Finding])

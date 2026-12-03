@@ -6,7 +6,7 @@ import psycopg
 import pytest
 from fastapi.testclient import TestClient
 
-from pgagent.api import create_app
+from pgagent.api import SummaryResponse, create_app
 from pgagent.api.deps import (
     get_healer_runner,
     get_llm_client,
@@ -1387,6 +1387,423 @@ def test_incidents_endpoint_returns_validated_records_newest_first_and_enforces_
         raise psycopg.OperationalError("appdb incidents unavailable")
 
     assert _make_client(store=_failing_store).get("/incidents").status_code == 503
+
+
+def test_list_escalations_joins_latest_confirmed_incident_outcome():
+    finding_id = str(uuid4())
+    now = datetime(2026, 12, 1, 15, 0, tzinfo=UTC)
+    conn = _FakeStoreConn(
+        lambda sql, params: [
+            {
+                "audit_id": uuid4(),
+                "finding_id": finding_id,
+                "ts": now,
+                "finding_type": "index_waste",
+                "severity": "warning",
+                "target": "public.idx_unused",
+                "action_id": None,
+                "tier": "high",
+                "reasons": ["unused index"],
+                "evidence": {},
+                "incident_outcome": "false_positive",
+            }
+        ]
+    )
+
+    rows_open = audit_store.list_escalations(store=conn, n=10, open_only=True)
+    assert len(rows_open) == 1
+    assert rows_open[0]["incident_outcome"] == "false_positive"
+
+    sql_open, params_open = conn.calls[0]
+    sql_open_lower = sql_open.lower()
+    assert params_open == (10,)
+    assert "incident_outcome" in sql_open_lower
+    assert "left join lateral" in sql_open_lower
+    assert "confirmed_at desc" in sql_open_lower
+    assert "not exists" in sql_open_lower
+    assert "outcome = 'resolved'" in sql_open_lower
+
+    audit_store.list_escalations(store=conn, n=5, open_only=False)
+    sql_all, params_all = conn.calls[1]
+    sql_all_lower = sql_all.lower()
+    assert params_all == (5,)
+    assert "incident_outcome" in sql_all_lower
+    assert "left join lateral" in sql_all_lower
+    assert "not exists" not in sql_all_lower
+
+
+def test_escalations_exposes_incident_outcome_states_without_breaking_fields():
+    unconfirmed_id = uuid4()
+    fp_id = uuid4()
+    resolved_id = uuid4()
+    now = datetime(2026, 12, 1, 16, 0, tzinfo=UTC)
+
+    rows = [
+        {
+            "audit_id": uuid4(),
+            "finding_id": str(unconfirmed_id),
+            "ts": now,
+            "finding_type": "sequence_exhaustion",
+            "severity": "critical",
+            "target": "public.orders_id_seq",
+            "action_id": None,
+            "tier": "high",
+            "reasons": ["sequence nearing max"],
+            "evidence": {"ratio": 0.9},
+            "incident_outcome": None,
+        },
+        {
+            "audit_id": uuid4(),
+            "finding_id": str(fp_id),
+            "ts": now,
+            "finding_type": "index_waste",
+            "severity": "warning",
+            "target": "public.idx_quarterly",
+            "action_id": None,
+            "tier": "high",
+            "reasons": ["unused index"],
+            "evidence": {"unused_indexes": [{"index_name": "idx_quarterly"}]},
+            "incident_outcome": "false_positive",
+        },
+        {
+            "audit_id": uuid4(),
+            "finding_id": str(resolved_id),
+            "ts": now,
+            "finding_type": "prepared_xact",
+            "severity": "warning",
+            "target": "prepared_xact:xa_done",
+            "action_id": None,
+            "tier": "high",
+            "reasons": ["orphaned 2PC"],
+            "evidence": {"gid": "xa_done"},
+            "incident_outcome": "resolved",
+        },
+    ]
+
+    def store_handler(sql, params):
+        if "NOT EXISTS" in sql:
+            return [r for r in rows if r["incident_outcome"] != "resolved"]
+        return rows
+
+    client = _make_client(ro=_FakeBlueboxRO(), store=_FakeStoreConn(store_handler))
+
+    resp_open = client.get("/escalations?open_only=true")
+    assert resp_open.status_code == 200
+    open_by_id = {item["finding_id"]: item for item in resp_open.json()}
+    assert set(open_by_id) == {str(unconfirmed_id), str(fp_id)}
+    assert open_by_id[str(unconfirmed_id)]["incident_outcome"] is None
+    assert open_by_id[str(fp_id)]["incident_outcome"] == "false_positive"
+
+    resp_all = client.get("/escalations?open_only=false")
+    assert resp_all.status_code == 200
+    all_by_id = {item["finding_id"]: item for item in resp_all.json()}
+    assert set(all_by_id) == {str(unconfirmed_id), str(fp_id), str(resolved_id)}
+    assert all_by_id[str(resolved_id)]["incident_outcome"] == "resolved"
+
+
+def test_audit_store_count_open_escalations_excludes_resolved_without_limit():
+    conn = _FakeStoreConn(lambda sql, params: [{"n": 4}])
+    count = audit_store.count_open_escalations(store=conn)
+
+    assert count == 4
+    assert len(conn.calls) == 1
+    sql, params = conn.calls[0]
+    sql_lower = sql.lower()
+    assert params == ()
+    assert "count(*)" in sql_lower
+    assert "verdict = 'escalate'" in sql_lower
+    assert "not exists" in sql_lower
+    assert "outcome = 'resolved'" in sql_lower
+    assert "limit" not in sql_lower
+
+
+def test_audit_store_count_recent_verdicts_defaults_missing_keys_and_uses_hours_window():
+    conn = _FakeStoreConn(
+        lambda sql, params: [
+            {"verdict": "allow", "n": 7},
+            {"verdict": "escalate", "n": 2},
+        ]
+    )
+    counts = audit_store.count_recent_verdicts(store=conn, hours=24)
+
+    assert counts == {"allow": 7, "deny": 0, "escalate": 2}
+    assert len(conn.calls) == 1
+    sql, params = conn.calls[0]
+    assert params == (24,)
+    assert "from agent.audit" in sql.lower()
+    assert "make_interval(hours => %s)" in sql.lower()
+    assert "group by verdict" in sql.lower()
+
+
+def _make_summary_store_handler(
+    *,
+    open_escalations: int = 0,
+    actions_last_hour: int = 0,
+    verdicts: list[dict] | None = None,
+    seen_hours: list[int] | None = None,
+    fail_on_verdicts: bool = False,
+):
+    verdict_rows = verdicts if verdicts is not None else []
+
+    def handler(sql, params):
+        sql_lower = sql.lower()
+        if "current_database()" in sql_lower:
+            return [{"database": "appdb", "role": "agent_store"}]
+        if "verdict = 'escalate'" in sql_lower and "count(*)" in sql_lower:
+            return [{"n": open_escalations}]
+        if "status='success'" in sql_lower and "interval '1 hour'" in sql_lower:
+            return [{"n": actions_last_hour}]
+        if "group by verdict" in sql_lower:
+            if fail_on_verdicts:
+                raise psycopg.OperationalError("verdict query timed out")
+            if seen_hours is not None:
+                seen_hours.append(params[0])
+            return verdict_rows
+        return []
+
+    return handler
+
+
+def test_summary_returns_cluster_metrics_grouped_findings_and_never_leaks_secrets():
+    fake_store = _FakeStoreConn(
+        _make_summary_store_handler(
+            open_escalations=3,
+            actions_last_hour=5,
+            verdicts=[
+                {"verdict": "allow", "n": 11},
+                {"verdict": "deny", "n": 2},
+                {"verdict": "escalate", "n": 4},
+            ],
+        )
+    )
+    fake_ro = _FakeBlueboxRO(
+        table_rows=[
+            {
+                "schema": "public",
+                "table": "orders",
+                "live": 10_000,
+                "dead": 20_000,
+                "mod_since_analyze": 0,
+                "xid_age": 1000,
+                "reloptions": None,
+                "default_av_scale_factor": 0.2,
+                "default_av_threshold": 50,
+            }
+        ],
+        activity_rows=[
+            {
+                "pid": 501,
+                "usename": "app_user",
+                "application_name": "worker",
+                "state": "idle in transaction",
+                "wait_event_type": None,
+                "wait_event": None,
+                "is_superuser": False,
+                "xact_age_s": 90.0,
+                "state_age_s": 90.0,
+                "query_age_s": 90.0,
+                "blocked_by": [],
+                "query": "UPDATE public.orders SET status='x'",
+            }
+        ],
+        sequences=[
+            {
+                "schemaname": "public",
+                "sequencename": "orders_id_seq",
+                "data_type": "integer",
+                "start_value": 1,
+                "min_value": 1,
+                "max_value": 2_147_483_647,
+                "increment_by": 1,
+                "cycle": False,
+                "last_value": 1_800_000_000,
+            }
+        ],
+    )
+    test_settings = Settings(
+        _env_file=None,
+        ro_dsn="postgresql://agent_ro:secret_ro_pw@localhost:5432/bluebox",
+        store_dsn="postgresql://agent_store:secret_store_pw@localhost:5432/appdb",
+        openrouter_api_key="sk-or-secret-summary-key",
+        llm_model="openrouter/free",
+        dry_run=True,
+        max_actions_per_hour=20,
+    )
+    runner = HealerRunner(
+        cycle_fn=lambda: CycleResult(findings_count=0, records=[]),
+        settings_obj=test_settings,
+    )
+
+    client = _make_client(ro=fake_ro, store=fake_store, cfg=test_settings, healer_runner=runner)
+    resp = client.get("/summary")
+    assert resp.status_code == 200
+
+    body = resp.json()
+    assert body["status"] == "ok"
+    assert body["bluebox"] == {
+        "connected": True,
+        "database": "bluebox",
+        "role": "agent_ro",
+        "error": None,
+    }
+    assert body["appdb"] == {
+        "connected": True,
+        "database": "appdb",
+        "role": "agent_store",
+        "error": None,
+    }
+    assert body["llm_configured"] is True
+    assert body["llm_model"] == "openrouter/free"
+    assert body["healer"] == {
+        "running": False,
+        "every_s": None,
+        "dry_run": True,
+        "last_run_at": None,
+        "next_run_at": None,
+        "last_error": None,
+    }
+    assert body["open_escalations"] == 3
+    # Active findings:
+    # - public.orders: TABLE_BLOAT (critical, low) + AUTOVACUUM_LAG (warning, medium)
+    # - pid:501: IDLE_IN_TXN (warning, medium)
+    # - public.orders_id_seq: SEQUENCE_EXHAUSTION (warning, high)
+    assert body["active_findings"] == {
+        "total": 4,
+        "by_severity": {"critical": 1, "warning": 3, "info": 0},
+        "by_tier": {"low": 1, "medium": 2, "high": 1},
+    }
+    assert body["rate_limit"] == {"actions_last_hour": 5, "max_actions_per_hour": 20}
+    assert body["recent_verdicts"] == {"allow": 11, "deny": 2, "escalate": 4}
+
+    for secret in ("secret_ro_pw", "secret_store_pw", "sk-or-secret-summary-key"):
+        assert secret not in resp.text
+
+
+def test_summary_reflects_live_healer_runner_state_and_verdict_window_hours():
+    seen_hours: list[int] = []
+    store_handler = _make_summary_store_handler(
+        open_escalations=1,
+        actions_last_hour=2,
+        verdicts=[{"verdict": "allow", "n": 3}],
+        seen_hours=seen_hours,
+    )
+
+    runner = HealerRunner(
+        cycle_fn=lambda: CycleResult(findings_count=0, records=[]),
+        settings_obj=Settings(_env_file=None, dry_run=False),
+    )
+    try:
+        runner.run_once(dry_run=True)
+        runner.start(every_s=30, dry_run=False)
+        client = _make_client(
+            ro=_FakeBlueboxRO(),
+            store=_FakeStoreConn(store_handler),
+            healer_runner=runner,
+        )
+
+        resp = client.get("/summary?verdict_window_hours=6")
+        assert resp.status_code == 200
+        parsed = SummaryResponse.model_validate(resp.json())
+        assert parsed.healer.running is True
+        assert parsed.healer.every_s == 30
+        assert parsed.healer.dry_run is False
+        assert parsed.healer.last_run_at is not None
+        assert parsed.healer.next_run_at is not None
+        assert parsed.healer.last_error is None
+        assert parsed.recent_verdicts.allow == 3
+        assert parsed.recent_verdicts.deny == 0
+        assert parsed.recent_verdicts.escalate == 0
+        assert seen_hours == [6]
+
+        assert client.get("/summary?verdict_window_hours=0").status_code == 422
+        assert client.get("/summary?verdict_window_hours=721").status_code == 422
+        with pytest.raises(ValueError, match="hours must be >= 1"):
+            audit_store.count_recent_verdicts(store=_FakeStoreConn(store_handler), hours=0)
+    finally:
+        runner.shutdown()
+
+
+def test_summary_degrades_gracefully_when_bluebox_or_appdb_unreachable():
+    def _failing_ro():
+        raise psycopg.OperationalError("bluebox refused")
+
+    def _failing_store():
+        raise psycopg.OperationalError("appdb refused")
+
+    store_handler = _make_summary_store_handler(
+        open_escalations=2,
+        actions_last_hour=4,
+        verdicts=[{"verdict": "deny", "n": 1}],
+    )
+
+    cfg = Settings(
+        _env_file=None,
+        ro_dsn="dbname=bluebox user=agent_ro password=hidden_ro_pw host=localhost",
+        store_dsn="dbname=appdb user=agent_store password=hidden_store_pw host=localhost",
+        max_actions_per_hour=15,
+    )
+
+    # Case 1: bluebox down, appdb up
+    client_no_ro = _make_client(ro=_failing_ro, store=_FakeStoreConn(store_handler), cfg=cfg)
+    resp1 = client_no_ro.get("/summary")
+    assert resp1.status_code == 200
+    body1 = resp1.json()
+    assert body1["status"] == "degraded"
+    assert body1["bluebox"]["connected"] is False
+    assert "bluebox refused" in (body1["bluebox"]["error"] or "")
+    assert body1["appdb"]["connected"] is True
+    assert body1["active_findings"] == {
+        "total": 0,
+        "by_severity": {"critical": 0, "warning": 0, "info": 0},
+        "by_tier": {"low": 0, "medium": 0, "high": 0},
+    }
+    assert body1["open_escalations"] == 2
+    assert body1["rate_limit"] == {"actions_last_hour": 4, "max_actions_per_hour": 15}
+    assert body1["recent_verdicts"] == {"allow": 0, "deny": 1, "escalate": 0}
+    assert "hidden_ro_pw" not in resp1.text
+
+    # Case 2: appdb down, bluebox up
+    fake_ro = _FakeBlueboxRO(
+        prepared_xacts=[
+            {"gid": "xa_1", "owner": "bluebox_app", "database": "bluebox", "age_s": 400.0}
+        ]
+    )
+    client_no_store = _make_client(ro=fake_ro, store=_failing_store, cfg=cfg)
+    resp2 = client_no_store.get("/summary")
+    assert resp2.status_code == 200
+    body2 = resp2.json()
+    assert body2["status"] == "degraded"
+    assert body2["bluebox"]["connected"] is True
+    assert body2["appdb"]["connected"] is False
+    assert "appdb refused" in (body2["appdb"]["error"] or "")
+    assert body2["active_findings"] == {
+        "total": 1,
+        "by_severity": {"critical": 0, "warning": 1, "info": 0},
+        "by_tier": {"low": 0, "medium": 0, "high": 1},
+    }
+    assert body2["open_escalations"] == 0
+    assert body2["rate_limit"] == {"actions_last_hour": 0, "max_actions_per_hour": 15}
+    assert body2["recent_verdicts"] == {"allow": 0, "deny": 0, "escalate": 0}
+    assert "hidden_store_pw" not in resp2.text
+
+    # Case 3: mid-query store failure resets store metrics atomically (no partial counts)
+    partial_fail_store = _FakeStoreConn(
+        _make_summary_store_handler(
+            open_escalations=9,
+            actions_last_hour=7,
+            fail_on_verdicts=True,
+        )
+    )
+    client_partial = _make_client(ro=fake_ro, store=partial_fail_store, cfg=cfg)
+    resp3 = client_partial.get("/summary")
+    assert resp3.status_code == 200
+    body3 = resp3.json()
+    assert body3["status"] == "degraded"
+    assert body3["appdb"]["connected"] is False
+    assert "verdict query timed out" in (body3["appdb"]["error"] or "")
+    assert body3["open_escalations"] == 0
+    assert body3["rate_limit"] == {"actions_last_hour": 0, "max_actions_per_hour": 15}
+    assert body3["recent_verdicts"] == {"allow": 0, "deny": 0, "escalate": 0}
 
 
 

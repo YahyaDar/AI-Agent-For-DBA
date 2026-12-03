@@ -1,6 +1,7 @@
 from pgagent.api.app import app, create_app
 from pgagent.api.healer_runner import HealerRunner
 from pgagent.api.schemas import (
+    ActiveFindingsSummary,
     ConfigSummary,
     DatabaseConnectivity,
     DiagnoseRequest,
@@ -10,16 +11,23 @@ from pgagent.api.schemas import (
     HealerOnceRequest,
     HealerOnceResponse,
     HealerStartRequest,
+    HealerStateSummary,
     HealerStatus,
     HealthResponse,
     IncidentConfirmRequest,
     IncidentConfirmResponse,
     IncidentMemoryItem,
+    RateLimitSummary,
     ResetAutovacuumRequest,
     SeedKBResponse,
+    SeverityCounts,
+    SummaryResponse,
+    TierCounts,
+    VerdictBreakdown,
 )
 
 __all__ = [
+    "ActiveFindingsSummary",
     "ConfigSummary",
     "DatabaseConnectivity",
     "DiagnoseRequest",
@@ -30,13 +38,19 @@ __all__ = [
     "HealerOnceResponse",
     "HealerRunner",
     "HealerStartRequest",
+    "HealerStateSummary",
     "HealerStatus",
     "HealthResponse",
     "IncidentConfirmRequest",
     "IncidentConfirmResponse",
     "IncidentMemoryItem",
+    "RateLimitSummary",
     "ResetAutovacuumRequest",
     "SeedKBResponse",
+    "SeverityCounts",
+    "SummaryResponse",
+    "TierCounts",
+    "VerdictBreakdown",
     "app",
     "create_app",
 ]
