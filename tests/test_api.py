@@ -8,14 +8,18 @@ from fastapi.testclient import TestClient
 
 from pgagent.api import create_app
 from pgagent.api.deps import (
+    get_healer_runner,
     get_llm_client,
     get_ro_opener,
     get_settings,
     get_store_opener,
 )
+from pgagent.api.healer_runner import HealerRunner
+from pgagent.api.schemas import HealerOnceResponse, HealerStatus
 from pgagent.audit import store as audit_store
 from pgagent.config import Settings
 from pgagent.copilot.client import LLMUnavailableError
+from pgagent.healer import CycleResult
 from pgagent.rag import retrieve
 from pgagent.schemas import (
     ActionId,
@@ -38,7 +42,14 @@ class _OfflineLLM:
         raise LLMUnavailableError("offline")
 
 
-def _make_client(*, ro=None, store=None, llm_client=None, cfg: Settings | None = None) -> TestClient:
+def _make_client(
+    *,
+    ro=None,
+    store=None,
+    llm_client=None,
+    cfg: Settings | None = None,
+    healer_runner: HealerRunner | None = None,
+) -> TestClient:
     app = create_app()
     if ro is not None:
         ro_opener = ro if callable(ro) else (lambda: nullcontext(ro))
@@ -50,6 +61,8 @@ def _make_client(*, ro=None, store=None, llm_client=None, cfg: Settings | None =
         app.dependency_overrides[get_llm_client] = lambda: llm_client
     if cfg is not None:
         app.dependency_overrides[get_settings] = lambda: cfg
+    if healer_runner is not None:
+        app.dependency_overrides[get_healer_runner] = lambda: healer_runner
     return TestClient(app)
 
 
@@ -748,6 +761,186 @@ def test_confirm_incident_persists_resolved_and_false_positive_and_roundtrips_to
         "/incidents/confirm",
         json={k: v for k, v in base_payload.items() if k not in ("finding_type", "target")},
     ).status_code == 422
+
+
+def test_checks_returns_validated_findings_readonly_and_handles_db_errors():
+    fake_ro = _FakeBlueboxRO(
+        sequences=[
+            {
+                "schemaname": "public",
+                "sequencename": "orders_id_seq",
+                "data_type": "integer",
+                "start_value": 1,
+                "min_value": 1,
+                "max_value": 2_147_483_647,
+                "increment_by": 1,
+                "cycle": False,
+                "last_value": 1_900_000_000,
+            }
+        ],
+        prepared_xacts=[
+            {
+                "gid": "orphan_xa_1",
+                "owner": "bluebox_app",
+                "database": "bluebox",
+                "age_s": 420.0,
+            }
+        ],
+    )
+    client = _make_client(ro=fake_ro)
+
+    resp = client.get("/checks")
+    assert resp.status_code == 200
+    findings = [Finding.model_validate(item) for item in resp.json()]
+    # Findings are sorted by severity: critical before warning before info
+    severities = [f.severity for f in findings]
+    order = {"critical": 0, "warning": 1, "info": 2}
+    assert severities == sorted(severities, key=lambda s: order[s])
+    by_type = {f.type: f for f in findings}
+    assert FindingType.SEQUENCE_EXHAUSTION in by_type
+    assert by_type[FindingType.SEQUENCE_EXHAUSTION].target == "public.orders_id_seq"
+    assert FindingType.PREPARED_XACT in by_type
+    assert by_type[FindingType.PREPARED_XACT].target == "prepared_xact:orphan_xa_1"
+
+    def _failing_ro():
+        raise psycopg.OperationalError("bluebox unreachable")
+
+    err_client = _make_client(ro=_failing_ro)
+    err_resp = err_client.get("/checks")
+    assert err_resp.status_code == 503
+    assert "bluebox unreachable" in err_resp.json()["detail"]
+
+
+def test_healer_once_runs_serialized_cycle_validates_strictly_and_handles_db_errors():
+    cfg = Settings(_env_file=None, dry_run=False)
+    finding = Finding(
+        type=FindingType.STALE_STATS,
+        severity="info",
+        target="public.rentals",
+        evidence={"mod_since_analyze": 4000},
+    )
+    rec = AuditRecord(
+        finding=finding,
+        action=ProposedAction(
+            finding_id=finding.id,
+            action_id=ActionId.ANALYZE_TABLE,
+            params={"schema_name": "public", "table": "rentals"},
+            rationale="stale stats",
+            proposed_by="rules",
+        ),
+        decision=PolicyDecision(verdict=Verdict.ALLOW, tier=RiskTier.LOW, reasons=["safe"]),
+        result=ExecutionResult(status="skipped", sql_executed="ANALYZE public.rentals"),
+    )
+    observed_dry_runs: list[bool] = []
+
+    def cycle_fn() -> CycleResult:
+        observed_dry_runs.append(cfg.dry_run)
+        print("[cycle] 1 finding(s)")
+        print("[allow] analyze_table public.rentals -> skipped")
+        return CycleResult(findings_count=1, records=[rec])
+
+    runner = HealerRunner(cycle_fn=cycle_fn, settings_obj=cfg)
+    client = _make_client(healer_runner=runner)
+
+    # 1. Explicit dry_run=true
+    resp = client.post("/healer/once", json={"dry_run": True})
+    assert resp.status_code == 200
+    parsed = HealerOnceResponse.model_validate(resp.json())
+    assert parsed.findings_count == 1
+    assert [r.id for r in parsed.records] == [rec.id]
+    assert [entry.line for entry in parsed.logs] == [
+        "[cycle] 1 finding(s)",
+        "[allow] analyze_table public.rentals -> skipped",
+    ]
+    assert observed_dry_runs == [True]
+    assert cfg.dry_run is False
+
+    # 2. Empty body defaults to dry_run=False
+    resp_default = client.post("/healer/once")
+    assert resp_default.status_code == 200
+    assert observed_dry_runs == [True, False]
+
+    # 3. Extra unknown fields rejected with 422
+    assert client.post("/healer/once", json={"dry_run": True, "bogus": 1}).status_code == 422
+
+    # 4. psycopg.Error during cycle returns 503
+    def failing_cycle() -> CycleResult:
+        raise psycopg.OperationalError("bluebox connection refused")
+
+    err_runner = HealerRunner(cycle_fn=failing_cycle, settings_obj=cfg)
+    err_client = _make_client(healer_runner=err_runner)
+    err_resp = err_client.post("/healer/once", json={"dry_run": True})
+    assert err_resp.status_code == 503
+    assert "bluebox connection refused" in err_resp.json()["detail"]
+
+
+def test_healer_start_stop_status_and_lifespan_shutdown():
+    cfg = Settings(_env_file=None, dry_run=False)
+    runner = HealerRunner(
+        cycle_fn=lambda: (print("[cycle] 0 finding(s)"), CycleResult(findings_count=0, records=[]))[1],
+        settings_obj=cfg,
+    )
+    app = create_app()
+    app.state.healer_runner = runner
+
+    with TestClient(app) as client:
+        # 1. Idle status before start
+        idle_resp = client.get("/healer/status")
+        assert idle_resp.status_code == 200
+        idle = HealerStatus.model_validate(idle_resp.json())
+        assert idle.running is False
+        assert idle.every_s is None
+        assert idle.dry_run is False
+        assert idle.last_run_at is None
+        assert idle.next_run_at is None
+        assert idle.last_error is None
+        assert idle.recent_logs == []
+
+        # 2. Validation: every_s < 5 and unknown fields rejected with 422
+        assert client.post("/healer/start", json={"every_s": 4}).status_code == 422
+        assert client.post("/healer/start", json={"every_s": 30, "extra": True}).status_code == 422
+
+        # 3. Start with custom interval and dry_run=True
+        start_resp = client.post("/healer/start", json={"every_s": 25, "dry_run": True})
+        assert start_resp.status_code == 200
+        started = HealerStatus.model_validate(start_resp.json())
+        assert started.running is True
+        assert started.every_s == 25
+        assert started.dry_run is True
+        assert started.next_run_at is not None
+
+        # 4. Run once and confirm recent_logs and last_run_at show up in GET /healer/status
+        assert client.post("/healer/once", json={"dry_run": True}).status_code == 200
+        status_resp = client.get("/healer/status")
+        assert status_resp.status_code == 200
+        status = HealerStatus.model_validate(status_resp.json())
+        assert status.running is True
+        assert status.last_run_at is not None
+        assert [e.line for e in status.recent_logs] == ["[cycle] 0 finding(s)"]
+
+        # 5. Update schedule with default body (every_s=30, dry_run=False)
+        upd_resp = client.post("/healer/start")
+        assert upd_resp.status_code == 200
+        updated = HealerStatus.model_validate(upd_resp.json())
+        assert updated.running is True
+        assert updated.every_s == 30
+        assert updated.dry_run is False
+
+        # 6. Stop cleanly
+        stop_resp = client.post("/healer/stop")
+        assert stop_resp.status_code == 200
+        stopped = HealerStatus.model_validate(stop_resp.json())
+        assert stopped.running is False
+        assert stopped.next_run_at is None
+
+        # 7. Start again, then exit TestClient context to verify FastAPI lifespan shuts down scheduler
+        assert client.post("/healer/start", json={"every_s": 15, "dry_run": True}).status_code == 200
+        assert runner.status().running is True
+
+    # Lifespan exit must have cleanly stopped the BackgroundScheduler
+    after_exit = runner.status()
+    assert after_exit.running is False
+    assert after_exit.next_run_at is None
 
 
 

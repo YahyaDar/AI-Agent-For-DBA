@@ -7,7 +7,14 @@ from uuid import UUID
 from pydantic import Field, model_validator
 
 from pgagent.copilot.pipeline import EscalatedStatus
-from pgagent.schemas import ActionId, FindingType, IncidentOutcome, RiskTier, Strict
+from pgagent.schemas import (
+    ActionId,
+    AuditRecord,
+    FindingType,
+    IncidentOutcome,
+    RiskTier,
+    Strict,
+)
 
 
 class DatabaseConnectivity(Strict):
@@ -104,3 +111,33 @@ class IncidentConfirmResponse(Strict):
     outcome: IncidentOutcome
     confirmed: Literal[True] = True
     confirmed_by: str
+
+
+class HealerLogEntry(Strict):
+    ts: datetime
+    line: str
+
+
+class HealerOnceRequest(Strict):
+    dry_run: bool = False
+
+
+class HealerOnceResponse(Strict):
+    records: list[AuditRecord] = Field(default_factory=list)
+    findings_count: int = Field(ge=0)
+    logs: list[HealerLogEntry] = Field(default_factory=list)
+
+
+class HealerStartRequest(Strict):
+    every_s: int = Field(default=30, ge=5)
+    dry_run: bool = False
+
+
+class HealerStatus(Strict):
+    running: bool
+    every_s: int | None = None
+    dry_run: bool
+    last_run_at: datetime | None = None
+    next_run_at: datetime | None = None
+    last_error: str | None = None
+    recent_logs: list[HealerLogEntry] = Field(default_factory=list)

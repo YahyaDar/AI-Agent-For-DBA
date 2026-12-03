@@ -1,5 +1,6 @@
 import json
 import time
+from dataclasses import dataclass, field
 
 from pgagent.audit import store
 from pgagent.checks import run_all_checks
@@ -163,14 +164,22 @@ def reset_autovacuum(target: str, ro=None, store_c=None) -> AuditRecord:
         return _run_action(finding, action, ro_c, sconn)
 
 
-def run_cycle() -> None:
+@dataclass(frozen=True)
+class CycleResult:
+    findings_count: int = 0
+    records: list[AuditRecord] = field(default_factory=list)
+
+
+def run_cycle() -> CycleResult:
     with ro_conn() as ro, store_conn() as sconn:
         findings = run_all_checks(ro)
         print(f"[cycle] {len(findings)} finding(s)")
+        records: list[AuditRecord] = []
         for f in findings:
             if store.seen_recently(sconn, f, settings.cooldown_s):
                 continue
             try:
-                handle(f, ro, sconn)
-            except Exception as e:
+                records.append(handle(f, ro, sconn))
+            except Exception as e:  # noqa: BLE001 - isolate per-finding errors within a cycle
                 print(f"[error] {f.type.value} {f.target}: {e}")
+        return CycleResult(findings_count=len(findings), records=records)

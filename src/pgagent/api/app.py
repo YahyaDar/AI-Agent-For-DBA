@@ -1,14 +1,17 @@
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Annotated, Any
 
 import psycopg
-from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from psycopg.conninfo import conninfo_to_dict
 
 from pgagent.api.deps import (
     ConnOpener,
+    get_healer_runner,
     get_llm_client,
     get_ro_conn,
     get_ro_opener,
@@ -16,11 +19,16 @@ from pgagent.api.deps import (
     get_store_conn,
     get_store_opener,
 )
+from pgagent.api.healer_runner import HealerRunner
 from pgagent.api.schemas import (
     ConfigSummary,
     DatabaseConnectivity,
     DiagnoseRequest,
     EscalationItem,
+    HealerOnceRequest,
+    HealerOnceResponse,
+    HealerStartRequest,
+    HealerStatus,
     HealthResponse,
     IncidentConfirmRequest,
     IncidentConfirmResponse,
@@ -32,7 +40,13 @@ from pgagent.copilot.client import LLMClient
 from pgagent.copilot.pipeline import EscalatedStatus, classify_escalated_status
 from pgagent.copilot.pipeline import diagnose as run_diagnose
 from pgagent.rag import record_incident
-from pgagent.schemas import AuditRecord, DiagnosisReport
+from pgagent.schemas import AuditRecord, DiagnosisReport, Finding
+
+_SEVERITY_ORDER = {"critical": 0, "warning": 1, "info": 2}
+
+
+def _sort_findings(findings: list[Finding]) -> list[Finding]:
+    return sorted(findings, key=lambda f: (_SEVERITY_ORDER.get(f.severity, 3), f.type.value, f.target))
 
 
 def _dsn_identity(dsn: str, *, default_db: str, default_role: str) -> tuple[str, str]:
@@ -110,12 +124,24 @@ def _enrich_escalations(rows: list[dict[str, Any]], ro: Any) -> list[EscalationI
     return items
 
 
+@asynccontextmanager
+async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
+    try:
+        yield
+    finally:
+        runner: HealerRunner | None = getattr(app.state, "healer_runner", None)
+        if runner is not None:
+            runner.shutdown()
+
+
 def create_app() -> FastAPI:
     app = FastAPI(
         title="pgagent API",
         version="0.1.0",
         description="HTTP interface over Agent Store, Monitored Target read-only telemetry, and Advisory Copilot.",
+        lifespan=_lifespan,
     )
+    app.state.healer_runner = HealerRunner()
 
     @app.exception_handler(psycopg.Error)
     def _handle_db_error(_request: Request, exc: psycopg.Error) -> JSONResponse:
@@ -150,6 +176,43 @@ def create_app() -> FastAPI:
                 copilot_rag_top_k=cfg.copilot_rag_top_k,
             ),
         )
+
+    @app.get("/checks", response_model=list[Finding])
+    def list_checks(
+        ro: Annotated[Any, Depends(get_ro_conn)],
+    ) -> list[Finding]:
+        return _sort_findings(run_all_checks(ro))
+
+    @app.post("/healer/once", response_model=HealerOnceResponse)
+    def post_healer_once(
+        runner: Annotated[HealerRunner, Depends(get_healer_runner)],
+        req: Annotated[HealerOnceRequest | None, Body()] = None,
+    ) -> HealerOnceResponse:
+        effective = req if req is not None else HealerOnceRequest()
+        return runner.run_once(dry_run=effective.dry_run)
+
+    @app.post("/healer/start", response_model=HealerStatus)
+    def post_healer_start(
+        runner: Annotated[HealerRunner, Depends(get_healer_runner)],
+        req: Annotated[HealerStartRequest | None, Body()] = None,
+    ) -> HealerStatus:
+        effective = req if req is not None else HealerStartRequest()
+        try:
+            return runner.start(every_s=effective.every_s, dry_run=effective.dry_run)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/healer/stop", response_model=HealerStatus)
+    def post_healer_stop(
+        runner: Annotated[HealerRunner, Depends(get_healer_runner)],
+    ) -> HealerStatus:
+        return runner.stop()
+
+    @app.get("/healer/status", response_model=HealerStatus)
+    def get_healer_status(
+        runner: Annotated[HealerRunner, Depends(get_healer_runner)],
+    ) -> HealerStatus:
+        return runner.status()
 
     @app.get("/audit", response_model=list[AuditRecord])
     def list_audit(
