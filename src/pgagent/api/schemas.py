@@ -45,6 +45,57 @@ class HealthResponse(Strict):
     config: ConfigSummary
 
 
+class HealerStateSummary(Strict):
+    running: bool
+    every_s: int | None = None
+    dry_run: bool
+    last_run_at: datetime | None = None
+    next_run_at: datetime | None = None
+    last_error: str | None = None
+
+
+class SeverityCounts(Strict):
+    critical: int = 0
+    warning: int = 0
+    info: int = 0
+
+
+class TierCounts(Strict):
+    low: int = 0
+    medium: int = 0
+    high: int = 0
+
+
+class ActiveFindingsSummary(Strict):
+    total: int = 0
+    by_severity: SeverityCounts = Field(default_factory=SeverityCounts)
+    by_tier: TierCounts = Field(default_factory=TierCounts)
+
+
+class RateLimitSummary(Strict):
+    actions_last_hour: int = 0
+    max_actions_per_hour: int
+
+
+class VerdictBreakdown(Strict):
+    allow: int = 0
+    deny: int = 0
+    escalate: int = 0
+
+
+class SummaryResponse(Strict):
+    status: Literal["ok", "degraded"]
+    bluebox: DatabaseConnectivity
+    appdb: DatabaseConnectivity
+    llm_configured: bool
+    llm_model: str
+    healer: HealerStateSummary
+    open_escalations: int
+    active_findings: ActiveFindingsSummary
+    rate_limit: RateLimitSummary
+    recent_verdicts: VerdictBreakdown
+
+
 class EscalationItem(Strict):
     audit_id: UUID
     finding_id: UUID
@@ -60,6 +111,7 @@ class EscalationItem(Strict):
     live_status: EscalatedStatus
     live_evidence: dict[str, Any] | None = None
     active_targets: list[str] = Field(default_factory=list)
+    incident_outcome: IncidentOutcome | None = None
 
 
 class DiagnoseRequest(Strict):
@@ -136,14 +188,11 @@ class HealerStartRequest(Strict):
     dry_run: bool = False
 
 
-class HealerStatus(Strict):
-    running: bool
-    every_s: int | None = None
-    dry_run: bool
-    last_run_at: datetime | None = None
-    next_run_at: datetime | None = None
-    last_error: str | None = None
+class HealerStatus(HealerStateSummary):
     recent_logs: list[HealerLogEntry] = Field(default_factory=list)
+
+    def to_summary(self) -> HealerStateSummary:
+        return HealerStateSummary.model_validate(self.model_dump(exclude={"recent_logs"}))
 
 
 class SeedKBResponse(Strict):

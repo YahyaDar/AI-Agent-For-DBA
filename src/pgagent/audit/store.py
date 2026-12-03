@@ -14,6 +14,15 @@ from pgagent.schemas import (
 )
 from pgagent.tools.db import use_store
 
+_OPEN_ESCALATION_CLAUSE = (
+    "AND NOT EXISTS ("
+    "SELECT 1 FROM agent.incidents i "
+    "WHERE i.finding_id = (a.record->'finding'->>'id')::uuid "
+    "AND i.confirmed = TRUE "
+    "AND i.outcome = 'resolved'"
+    ") "
+)
+
 
 def record(rec: AuditRecord, store=None) -> None:
     with use_store(store) as c:
@@ -112,16 +121,7 @@ def list_recent_records(
 
 
 def list_escalations(store=None, n: int = 20, *, open_only: bool = True) -> list[dict]:
-    open_clause = (
-        "AND NOT EXISTS ("
-        "SELECT 1 FROM agent.incidents i "
-        "WHERE i.finding_id = (a.record->'finding'->>'id')::uuid "
-        "AND i.confirmed = TRUE "
-        "AND i.outcome = 'resolved'"
-        ") "
-        if open_only
-        else ""
-    )
+    open_clause = _OPEN_ESCALATION_CLAUSE if open_only else ""
     with use_store(store) as c:
         return c.execute(
             "SELECT a.id AS audit_id, "
@@ -133,14 +133,56 @@ def list_escalations(store=None, n: int = 20, *, open_only: bool = True) -> list
             "a.action_id, "
             "a.tier, "
             "a.record->'decision'->'reasons' AS reasons, "
-            "a.record->'finding'->'evidence' AS evidence "
+            "a.record->'finding'->'evidence' AS evidence, "
+            "inc.outcome AS incident_outcome "
             "FROM agent.audit a "
+            "LEFT JOIN LATERAL ("
+            "SELECT i.outcome "
+            "FROM agent.incidents i "
+            "WHERE i.finding_id = (a.record->'finding'->>'id')::uuid "
+            "AND i.confirmed = TRUE "
+            "AND i.outcome IS NOT NULL "
+            "ORDER BY i.confirmed_at DESC NULLS LAST, i.created_at DESC "
+            "LIMIT 1"
+            ") inc ON TRUE "
             "WHERE a.verdict = 'escalate' "
             f"{open_clause}"
             "ORDER BY a.ts DESC "
             "LIMIT %s",
             (n,),
         ).fetchall()
+
+
+def count_open_escalations(store=None) -> int:
+    """Count open escalated audit records (excluding those confirmed resolved)."""
+    with use_store(store) as c:
+        row = c.execute(
+            "SELECT count(*) AS n "
+            "FROM agent.audit a "
+            "WHERE a.verdict = 'escalate' "
+            f"{_OPEN_ESCALATION_CLAUSE}"
+        ).fetchone()
+    return int(row["n"]) if row else 0
+
+
+def count_recent_verdicts(store=None, *, hours: int = 24) -> dict[str, int]:
+    """Count allow, deny, and escalate verdicts in appdb.agent.audit over the last `hours` hours."""
+    if hours < 1:
+        raise ValueError("hours must be >= 1")
+    counts = {v.value: 0 for v in Verdict}
+    with use_store(store) as c:
+        rows = c.execute(
+            "SELECT verdict, count(*) AS n "
+            "FROM agent.audit "
+            "WHERE ts > now() - make_interval(hours => %s) "
+            "GROUP BY verdict",
+            (hours,),
+        ).fetchall()
+    for row in rows:
+        verdict = str(row["verdict"])
+        if verdict in counts:
+            counts[verdict] = int(row["n"])
+    return counts
 
 
 def get_finding_audit(finding_id: UUID | str, store=None) -> AuditRecord | None:

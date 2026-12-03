@@ -7,6 +7,7 @@ from pgagent.checks import run_all_checks
 from pgagent.config import settings
 from pgagent.executor import execute, snapshot, verify_postcondition
 from pgagent.policy import evaluate
+from pgagent.policy.catalog import CATALOG
 from pgagent.schemas import (
     ActionId,
     AuditRecord,
@@ -65,6 +66,15 @@ def propose(f: Finding) -> ProposedAction | None:
         return ProposedAction(finding_id=f.id, action_id=ActionId.CANCEL_BACKEND, proposed_by="rules",
                               params={"pid": f.evidence["pid"]}, rationale="cancel long-running active query")
     return None
+
+
+def finding_tier(f: Finding) -> RiskTier:
+    """Resolve the Risk Tier associated with a Finding via the rules proposer and action catalog."""
+    action = propose(f)
+    if action is None:
+        return RiskTier.HIGH
+    spec = CATALOG.get(action.action_id)
+    return spec.tier if spec is not None else RiskTier.HIGH
 
 
 def _record_audit(rec: AuditRecord, store_c=None) -> None:

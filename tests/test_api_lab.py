@@ -4,9 +4,10 @@ from fastapi.testclient import TestClient
 
 from conftest import LAB_APPDB_ADMIN_DSN, LAB_OWNER_DSN, wait_for
 from pgagent import healer
-from pgagent.api import HealerOnceResponse, HealerStatus, create_app
+from pgagent.api import HealerOnceResponse, HealerStatus, SummaryResponse, create_app
 from pgagent.api.deps import get_llm_client
 from pgagent.api.schemas import DiagnosisRecordItem, IncidentMemoryItem
+from pgagent.audit import store as audit_store
 from pgagent.config import settings
 from pgagent.copilot.client import LLMUnavailableError
 from pgagent.rag import load_curated_runbooks, retrieve, seed_knowledge_base
@@ -14,8 +15,12 @@ from pgagent.schemas import (
     ActionId,
     AuditRecord,
     DiagnosisReport,
+    ExecutionResult,
     Finding,
     FindingType,
+    PolicyDecision,
+    ProposedAction,
+    RiskTier,
     Verdict,
 )
 from scenarios import stale_stats
@@ -310,3 +315,136 @@ def test_live_api_admin_endpoints_audit_filters_and_diagnoses_incidents_history(
     assert str(inc_items[1].id) == i1.json()["id"]
     assert inc_items[0].outcome is not None and inc_items[0].outcome.value == "false_positive"
     assert inc_items[1].outcome is not None and inc_items[1].outcome.value == "resolved"
+
+
+def test_live_api_incident_outcome_transitions_and_summary_metrics():
+    app = create_app()
+    client = TestClient(app)
+
+    # Record an escalated finding, an allowed success action, and a denied action
+    esc_finding = Finding(
+        type=FindingType.INDEX_WASTE,
+        severity="warning",
+        target="public.idx_lab_quarterly",
+        evidence={"unused_indexes": [{"index_name": "idx_lab_quarterly"}]},
+    )
+    healer.handle(esc_finding, ro=None)
+
+    allow_finding = Finding(
+        type=FindingType.STALE_STATS,
+        severity="warning",
+        target="public.orders",
+        evidence={"mod_since_analyze": 2000},
+    )
+    audit_store.record(
+        AuditRecord(
+            finding=allow_finding,
+            action=ProposedAction(
+                finding_id=allow_finding.id,
+                action_id=ActionId.ANALYZE_TABLE,
+                params={"schema_name": "public", "table": "orders"},
+                rationale="refresh stats",
+                proposed_by="rules",
+            ),
+            decision=PolicyDecision(verdict=Verdict.ALLOW, tier=RiskTier.LOW, reasons=["safe"]),
+            result=ExecutionResult(
+                status="success", sql_executed="ANALYZE public.orders", duration_ms=10
+            ),
+        )
+    )
+
+    deny_finding = Finding(
+        type=FindingType.TABLE_BLOAT,
+        severity="warning",
+        target="pg_catalog.pg_class",
+        evidence={"dead": 50_000},
+    )
+    audit_store.record(
+        AuditRecord(
+            finding=deny_finding,
+            action=ProposedAction(
+                finding_id=deny_finding.id,
+                action_id=ActionId.VACUUM_TABLE,
+                params={"schema_name": "pg_catalog", "table": "pg_class"},
+                rationale="protected schema test",
+                proposed_by="rules",
+            ),
+            decision=PolicyDecision(
+                verdict=Verdict.DENY, tier=RiskTier.LOW, reasons=["protected schema"]
+            ),
+        )
+    )
+
+    # 1. Initially unconfirmed: incident_outcome is None and open_escalations is 1
+    open_initial = client.get("/escalations?open_only=true").json()
+    assert len(open_initial) == 1
+    assert open_initial[0]["finding_id"] == str(esc_finding.id)
+    assert open_initial[0]["incident_outcome"] is None
+
+    summary1 = SummaryResponse.model_validate(client.get("/summary").json())
+    assert summary1.status == "ok"
+    assert summary1.bluebox.connected is True
+    assert summary1.bluebox.role == "agent_ro"
+    assert summary1.appdb.connected is True
+    assert summary1.appdb.role == "agent_store"
+    assert summary1.healer.running is False
+    assert summary1.open_escalations == 1
+    assert summary1.rate_limit.actions_last_hour == 1
+    assert summary1.recent_verdicts.allow == 1
+    assert summary1.recent_verdicts.deny == 1
+    assert summary1.recent_verdicts.escalate == 1
+    assert summary1.active_findings.total == (
+        summary1.active_findings.by_severity.critical
+        + summary1.active_findings.by_severity.warning
+        + summary1.active_findings.by_severity.info
+    )
+    assert summary1.active_findings.total == (
+        summary1.active_findings.by_tier.low
+        + summary1.active_findings.by_tier.medium
+        + summary1.active_findings.by_tier.high
+    )
+
+    # 2. Confirm false_positive: remains in open_only=true with incident_outcome="false_positive"
+    fp_resp = client.post(
+        "/incidents/confirm",
+        json={
+            "finding_id": str(esc_finding.id),
+            "title": "Quarterly index intentionally unused between quarters",
+            "diagnosis_summary": "Used only during quarter-end batch reporting.",
+            "remediation": "Keep index; do not drop.",
+            "outcome": "false_positive",
+            "confirmed_by": "dba_lead",
+        },
+    )
+    assert fp_resp.status_code == 201
+
+    open_after_fp = client.get("/escalations?open_only=true").json()
+    assert len(open_after_fp) == 1
+    assert open_after_fp[0]["finding_id"] == str(esc_finding.id)
+    assert open_after_fp[0]["incident_outcome"] == "false_positive"
+
+    summary_after_fp = SummaryResponse.model_validate(client.get("/summary").json())
+    assert summary_after_fp.open_escalations == 1
+
+    # 3. Later confirm resolved: leaves open_only=true, latest outcome is "resolved" in open_only=false
+    resolved_resp = client.post(
+        "/incidents/confirm",
+        json={
+            "finding_id": str(esc_finding.id),
+            "title": "Quarterly index retired after schema migration",
+            "diagnosis_summary": "Reporting migrated to warehouse.",
+            "remediation": "Dropped index during maintenance window.",
+            "outcome": "resolved",
+            "confirmed_by": "dba_oncall",
+        },
+    )
+    assert resolved_resp.status_code == 201
+
+    assert client.get("/escalations?open_only=true").json() == []
+    all_after_resolved = client.get("/escalations?open_only=false").json()
+    assert len(all_after_resolved) == 1
+    assert all_after_resolved[0]["incident_outcome"] == "resolved"
+
+    summary_after_resolved = SummaryResponse.model_validate(client.get("/summary").json())
+    assert summary_after_resolved.open_escalations == 0
+    assert summary_after_resolved.recent_verdicts.escalate == 1
