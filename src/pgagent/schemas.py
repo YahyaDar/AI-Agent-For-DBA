@@ -75,8 +75,14 @@ class PolicyDecision(Strict):
     reasons: list[str]
     checks: list[CheckResult] = []
 
+class ExecutionStatus(StrEnum):
+    SUCCESS = "success"
+    FAILED = "failed"
+    SKIPPED = "skipped"
+
+
 class ExecutionResult(Strict):
-    status: Literal["success", "failed", "skipped"]
+    status: ExecutionStatus
     sql_executed: str | None = None
     duration_ms: int | None = None
     error: str | None = None

@@ -4,6 +4,7 @@ from pgagent.api.schemas import (
     ConfigSummary,
     DatabaseConnectivity,
     DiagnoseRequest,
+    DiagnosisRecordItem,
     EscalationItem,
     HealerLogEntry,
     HealerOnceRequest,
@@ -13,12 +14,16 @@ from pgagent.api.schemas import (
     HealthResponse,
     IncidentConfirmRequest,
     IncidentConfirmResponse,
+    IncidentMemoryItem,
+    ResetAutovacuumRequest,
+    SeedKBResponse,
 )
 
 __all__ = [
     "ConfigSummary",
     "DatabaseConnectivity",
     "DiagnoseRequest",
+    "DiagnosisRecordItem",
     "EscalationItem",
     "HealerLogEntry",
     "HealerOnceRequest",
@@ -29,6 +34,9 @@ __all__ = [
     "HealthResponse",
     "IncidentConfirmRequest",
     "IncidentConfirmResponse",
+    "IncidentMemoryItem",
+    "ResetAutovacuumRequest",
+    "SeedKBResponse",
     "app",
     "create_app",
 ]
