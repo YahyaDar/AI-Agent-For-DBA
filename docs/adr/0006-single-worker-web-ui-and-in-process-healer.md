@@ -1,0 +1,3 @@
+# Single-Worker FastAPI Web UI with In-Process Scheduled Healer
+
+Serving the Web UI directly from FastAPI (`GET /`) and managing the scheduled **Healer** loop (`BackgroundScheduler` from APScheduler) in-process allows one command (`uv run uvicorn pgagent.api.app:app`) to run the dashboard, API, live cycle log ring buffer, and autonomous healer without a separate frontend build or worker supervisor. This trades horizontal multi-worker scaling for operational simplicity: the service must run as a single worker (`--workers 1`) with a process-local `threading.Lock` serializing `run_cycle()` and temporary `dry_run` overrides so concurrent scheduled ticks and manual UI triggers never race against `bluebox` or `appdb`.
