@@ -7,6 +7,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from psycopg.conninfo import conninfo_to_dict
 
+from pgagent import healer
 from pgagent.api.deps import (
     ConnOpener,
     get_llm_client,
@@ -20,10 +21,14 @@ from pgagent.api.schemas import (
     ConfigSummary,
     DatabaseConnectivity,
     DiagnoseRequest,
+    DiagnosisRecordItem,
     EscalationItem,
     HealthResponse,
     IncidentConfirmRequest,
     IncidentConfirmResponse,
+    IncidentMemoryItem,
+    ResetAutovacuumRequest,
+    SeedKBResponse,
 )
 from pgagent.audit import store as audit_store
 from pgagent.checks import run_all_checks
@@ -31,8 +36,15 @@ from pgagent.config import Settings
 from pgagent.copilot.client import LLMClient
 from pgagent.copilot.pipeline import EscalatedStatus, classify_escalated_status
 from pgagent.copilot.pipeline import diagnose as run_diagnose
-from pgagent.rag import record_incident
-from pgagent.schemas import AuditRecord, DiagnosisReport
+from pgagent.rag import record_incident, seed_knowledge_base
+from pgagent.schemas import (
+    AuditRecord,
+    DiagnosisReport,
+    ExecutionStatus,
+    FindingType,
+    RiskTier,
+    Verdict,
+)
 
 
 def _dsn_identity(dsn: str, *, default_db: str, default_role: str) -> tuple[str, str]:
@@ -155,8 +167,19 @@ def create_app() -> FastAPI:
     def list_audit(
         store: Annotated[Any, Depends(get_store_conn)],
         limit: Annotated[int, Query(ge=1, le=200)] = 20,
+        verdict: Verdict | None = None,
+        tier: RiskTier | None = None,
+        finding_type: FindingType | None = None,
+        status: ExecutionStatus | None = None,
     ) -> list[AuditRecord]:
-        return audit_store.list_recent_records(store=store, n=limit)
+        return audit_store.list_recent_records(
+            store=store,
+            n=limit,
+            verdict=verdict,
+            tier=tier,
+            finding_type=finding_type,
+            status=status,
+        )
 
     @app.get("/escalations", response_model=list[EscalationItem])
     def list_escalations(
@@ -243,6 +266,37 @@ def create_app() -> FastAPI:
             confirmed=True,
             confirmed_by=req.confirmed_by,
         )
+
+    @app.post("/seed-kb", response_model=SeedKBResponse)
+    def post_seed_kb(
+        store: Annotated[Any, Depends(get_store_conn)],
+    ) -> SeedKBResponse:
+        seeded = seed_knowledge_base(store=store)
+        return SeedKBResponse(seeded_chunks=seeded)
+
+    @app.post("/reset-autovacuum", response_model=AuditRecord)
+    def post_reset_autovacuum(
+        req: ResetAutovacuumRequest,
+        ro: Annotated[Any, Depends(get_ro_conn)],
+        store: Annotated[Any, Depends(get_store_conn)],
+    ) -> AuditRecord:
+        return healer.reset_autovacuum(req.target, ro=ro, store_c=store, dry_run=req.dry_run)
+
+    @app.get("/diagnoses", response_model=list[DiagnosisRecordItem])
+    def list_diagnoses(
+        store: Annotated[Any, Depends(get_store_conn)],
+        limit: Annotated[int, Query(ge=1, le=200)] = 20,
+    ) -> list[DiagnosisRecordItem]:
+        rows = audit_store.list_diagnoses(store=store, n=limit)
+        return [DiagnosisRecordItem.model_validate(row) for row in rows]
+
+    @app.get("/incidents", response_model=list[IncidentMemoryItem])
+    def list_incidents(
+        store: Annotated[Any, Depends(get_store_conn)],
+        limit: Annotated[int, Query(ge=1, le=200)] = 20,
+    ) -> list[IncidentMemoryItem]:
+        rows = audit_store.list_incidents(store=store, n=limit)
+        return [IncidentMemoryItem.model_validate(row) for row in rows]
 
     return app
 

@@ -105,7 +105,14 @@ def emit_escalation_alert(rec: AuditRecord) -> str:
     return message
 
 
-def _run_action(f: Finding, action: ProposedAction, ro, store_c=None) -> AuditRecord:
+def _run_action(
+    f: Finding,
+    action: ProposedAction,
+    ro,
+    store_c=None,
+    *,
+    dry_run: bool | None = None,
+) -> AuditRecord:
     decision = evaluate(action, f, ro, store=store_c)
     if decision.verdict != Verdict.ALLOW:
         rec = AuditRecord(finding=f, action=action, decision=decision)
@@ -116,7 +123,7 @@ def _run_action(f: Finding, action: ProposedAction, ro, store_c=None) -> AuditRe
             print(f"[{decision.verdict.value}] {action.action_id.value} {f.target}: {'; '.join(decision.reasons)}")
         return rec
     before = snapshot(action, ro)
-    result = execute(action)
+    result = execute(action, dry_run=dry_run) if dry_run is not None else execute(action)
     time.sleep(1)                       # let stats settle before the after-snapshot
     after = snapshot(action, ro)
     result = verify_postcondition(action, before, after, result)
@@ -141,7 +148,13 @@ def handle(f: Finding, ro, store_c=None) -> AuditRecord:
     return _run_action(f, action, ro, store_c)
 
 
-def reset_autovacuum(target: str, ro=None, store_c=None) -> AuditRecord:
+def reset_autovacuum(
+    target: str,
+    ro=None,
+    store_c=None,
+    *,
+    dry_run: bool | None = None,
+) -> AuditRecord:
     """Revert per-table autovacuum tuning back to cluster defaults through the Policy Engine."""
     schema, table = target.split(".", 1) if "." in target else ("", target)
     finding = Finding(
@@ -158,9 +171,9 @@ def reset_autovacuum(target: str, ro=None, store_c=None) -> AuditRecord:
         rationale="revert per-table autovacuum tuning to cluster defaults",
     )
     if ro is not None:
-        return _run_action(finding, action, ro, store_c)
+        return _run_action(finding, action, ro, store_c, dry_run=dry_run)
     with ro_conn() as ro_c, store_conn() as sconn:
-        return _run_action(finding, action, ro_c, sconn)
+        return _run_action(finding, action, ro_c, sconn, dry_run=dry_run)
 
 
 def run_cycle() -> None:

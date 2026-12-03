@@ -12,7 +12,7 @@ from pgagent.policy.catalog import (
     PidParams,
     TableParams,
 )
-from pgagent.schemas import ActionId, ExecutionResult, ProposedAction
+from pgagent.schemas import ActionId, ExecutionResult, ExecutionStatus, ProposedAction
 
 EXPECTED_STMT = {
     ActionId.VACUUM_TABLE: "VacuumStmt",
@@ -182,7 +182,7 @@ def verify_postcondition(
         if before_age is not None and after_age is not None and after_age >= before_age:
             return result.model_copy(
                 update={
-                    "status": "failed",
+                    "status": ExecutionStatus.FAILED,
                     "error": f"postcondition failed: relfrozenxid age did not decrease ({before_age} -> {after_age})",
                 }
             )
@@ -192,7 +192,7 @@ def verify_postcondition(
         if before_dead > 0 and after_dead >= before_dead:
             return result.model_copy(
                 update={
-                    "status": "failed",
+                    "status": ExecutionStatus.FAILED,
                     "error": f"postcondition failed: dead tuples did not decrease ({before_dead} -> {after_dead})",
                 }
             )
@@ -203,7 +203,7 @@ def verify_postcondition(
         ):
             return result.model_copy(
                 update={
-                    "status": "failed",
+                    "status": ExecutionStatus.FAILED,
                     "error": "postcondition failed: last_vacuum did not advance",
                 }
             )
@@ -217,7 +217,7 @@ def verify_postcondition(
         if not (analyze_advanced or mod_decreased):
             return result.model_copy(
                 update={
-                    "status": "failed",
+                    "status": ExecutionStatus.FAILED,
                     "error": (
                         f"postcondition failed: last_analyze did not advance ({before_an} -> {after_an}) "
                         f"and mod_since_analyze did not decrease ({before_mod} -> {after_mod})"
@@ -229,7 +229,7 @@ def verify_postcondition(
         if after_invalid > 0:
             return result.model_copy(
                 update={
-                    "status": "failed",
+                    "status": ExecutionStatus.FAILED,
                     "error": f"postcondition failed: {after_invalid} invalid index(es) remain after reindex",
                 }
             )
@@ -243,7 +243,7 @@ def verify_postcondition(
         ):
             return result.model_copy(
                 update={
-                    "status": "failed",
+                    "status": ExecutionStatus.FAILED,
                     "error": f"postcondition failed: index size grew ({before_idx_sz} -> {after_idx_sz})",
                 }
             )
@@ -257,7 +257,7 @@ def verify_postcondition(
         ):
             return result.model_copy(
                 update={
-                    "status": "failed",
+                    "status": ExecutionStatus.FAILED,
                     "error": (
                         f"postcondition failed: backend pid={action.params.get('pid')} "
                         f"still active running the same query"
@@ -274,7 +274,7 @@ def verify_postcondition(
         if not (sf_ok and th_ok):
             return result.model_copy(
                 update={
-                    "status": "failed",
+                    "status": ExecutionStatus.FAILED,
                     "error": (
                         f"postcondition failed: reloptions did not match requested tuning "
                         f"(got {after.get('reloptions')!r})"
@@ -286,7 +286,7 @@ def verify_postcondition(
         if "autovacuum_vacuum_scale_factor" in opts or "autovacuum_vacuum_threshold" in opts:
             return result.model_copy(
                 update={
-                    "status": "failed",
+                    "status": ExecutionStatus.FAILED,
                     "error": (
                         f"postcondition failed: autovacuum reloptions still present after reset "
                         f"(got {after.get('reloptions')!r})"
@@ -302,7 +302,7 @@ def verify_postcondition(
         if after_exists and after_state == before_state:
             return result.model_copy(
                 update={
-                    "status": "failed",
+                    "status": ExecutionStatus.FAILED,
                     "error": (
                         f"postcondition failed: backend pid={action.params.get('pid')} "
                         f"still exists in state {after_state!r}"
@@ -313,13 +313,14 @@ def verify_postcondition(
     return result
 
 
-def execute(action: ProposedAction) -> ExecutionResult:
+def execute(action: ProposedAction, *, dry_run: bool | None = None) -> ExecutionResult:
     # autocommit is required: VACUUM / REINDEX CONCURRENTLY cannot run inside a transaction block
+    effective_dry_run = settings.dry_run or bool(dry_run)
     with psycopg.connect(settings.exec_dsn, autocommit=True, application_name="pgagent_exec",
                          options="-c lock_timeout=5000 -c statement_timeout=600000") as conn:
         sql_text = build_sql(action, conn)
         validate_ast(sql_text, action.action_id)
-        if settings.dry_run:
+        if effective_dry_run:
             return ExecutionResult(status="skipped", sql_executed=sql_text)
         t0 = time.monotonic()
         try:

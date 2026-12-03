@@ -750,6 +750,456 @@ def test_confirm_incident_persists_resolved_and_false_positive_and_roundtrips_to
     ).status_code == 422
 
 
+def test_list_recent_records_applies_optional_sql_filters_and_orders_newest_first():
+    finding = Finding(
+        type=FindingType.TABLE_BLOAT,
+        severity="warning",
+        target="public.orders",
+        evidence={"dead_tup": 15_000},
+    )
+    rec = AuditRecord(
+        finding=finding,
+        action=ProposedAction(
+            finding_id=finding.id,
+            action_id=ActionId.VACUUM_TABLE,
+            params={"schema_name": "public", "table": "orders"},
+            rationale="reclaim dead tuples",
+            proposed_by="rules",
+        ),
+        decision=PolicyDecision(verdict=Verdict.ALLOW, tier=RiskTier.LOW, reasons=["safe"]),
+        result=ExecutionResult(status="success", sql_executed="VACUUM public.orders", duration_ms=19),
+    )
+
+    captured: list[tuple[str, tuple]] = []
+
+    def handler(sql, params):
+        captured.append((sql, params))
+        return [{"record": rec.model_dump(mode="json")}]
+
+    conn = _FakeStoreConn(handler)
+
+    # Single filter
+    res_single = audit_store.list_recent_records(store=conn, n=10, verdict=Verdict.ALLOW)
+    assert [r.id for r in res_single] == [rec.id]
+    sql_single, params_single = captured[-1]
+    assert "WHERE verdict = %s" in sql_single
+    assert "ORDER BY ts DESC LIMIT %s" in sql_single
+    assert params_single == ("allow", 10)
+
+    # Combined filters
+    res_combo = audit_store.list_recent_records(
+        store=conn,
+        n=5,
+        verdict="allow",
+        tier=RiskTier.LOW,
+        finding_type=FindingType.TABLE_BLOAT,
+        status="success",
+    )
+    assert [r.id for r in res_combo] == [rec.id]
+    sql_combo, params_combo = captured[-1]
+    assert "verdict = %s" in sql_combo
+    assert "tier = %s" in sql_combo
+    assert "finding_type = %s" in sql_combo
+    assert "status = %s" in sql_combo
+    assert "ORDER BY ts DESC LIMIT %s" in sql_combo
+    assert params_combo == ("allow", "low", "table_bloat", "success", 5)
+
+    # Invalid status rejected symmetrically with enum filters
+    with pytest.raises(ValueError):
+        audit_store.list_recent_records(store=conn, n=5, status="invalid_status")
+
+
+def test_audit_endpoint_forwards_filters_and_rejects_invalid_values():
+    finding = Finding(
+        type=FindingType.LOCK_WAIT,
+        severity="critical",
+        target="pid:999",
+        evidence={"blocker_pid": 999},
+    )
+    rec = AuditRecord(
+        finding=finding,
+        action=None,
+        decision=PolicyDecision(verdict=Verdict.ESCALATE, tier=RiskTier.HIGH, reasons=["high risk"]),
+    )
+
+    captured: list[tuple[str, tuple]] = []
+
+    def handler(sql, params):
+        captured.append((sql, params))
+        return [{"record": rec.model_dump(mode="json")}]
+
+    client = _make_client(store=_FakeStoreConn(handler))
+
+    resp = client.get(
+        "/audit?limit=15&verdict=escalate&tier=high&finding_type=lock_wait&status=skipped"
+    )
+    assert resp.status_code == 200
+    items = [AuditRecord.model_validate(x) for x in resp.json()]
+    assert [x.id for x in items] == [rec.id]
+    sql, params = captured[-1]
+    assert "WHERE" in sql
+    assert params == ("escalate", "high", "lock_wait", "skipped", 15)
+
+    # Partial filter combination
+    resp_partial = client.get("/audit?verdict=deny&status=failed")
+    assert resp_partial.status_code == 200
+    assert captured[-1][1] == ("deny", "failed", 20)
+
+    # Invalid filter values rejected with 422
+    assert client.get("/audit?verdict=unknown").status_code == 422
+    assert client.get("/audit?tier=critical").status_code == 422
+    assert client.get("/audit?finding_type=not_a_finding").status_code == 422
+    assert client.get("/audit?status=pending").status_code == 422
+
+
+def test_seed_kb_endpoint_seeds_curated_runbooks_and_handles_store_error():
+    from pgagent.rag import load_curated_runbooks
+
+    upserted_keys: list[str] = []
+
+    def handler(sql, params):
+        assert "INSERT INTO agent.kb_chunks" in sql
+        assert "ON CONFLICT (source_key) DO UPDATE" in sql
+        upserted_keys.append(params[1])
+        return []
+
+    fake_store = _FakeStoreConn(handler)
+    client = _make_client(store=fake_store)
+
+    resp = client.post("/seed-kb")
+    assert resp.status_code == 200
+    expected_count = len(load_curated_runbooks())
+    assert resp.json() == {"seeded_chunks": expected_count}
+    assert len(upserted_keys) == expected_count
+
+    # Second call is idempotent and returns the same seeded count
+    resp2 = client.post("/seed-kb")
+    assert resp2.status_code == 200
+    assert resp2.json() == {"seeded_chunks": expected_count}
+
+    # Store failure returns 503
+    def _failing_store():
+        raise psycopg.OperationalError("appdb unavailable during seed-kb")
+
+    err_client = _make_client(store=_failing_store)
+    err_resp = err_client.post("/seed-kb")
+    assert err_resp.status_code == 503
+    assert "appdb unavailable" in err_resp.json()["detail"]
+
+
+def test_reset_autovacuum_validates_target_scopes_dry_run_and_returns_audit_record(monkeypatch):
+    from pgagent import healer
+    from pgagent.config import settings as global_settings
+
+    monkeypatch.setattr(global_settings, "dry_run", False)
+    monkeypatch.setattr(healer.time, "sleep", lambda _s: None)
+
+    observed_calls: list[tuple[bool | None, bool]] = []
+    recorded_audits: list[tuple[str, tuple]] = []
+
+    def fake_execute(action, *, dry_run=None):
+        effective = global_settings.dry_run or bool(dry_run)
+        observed_calls.append((dry_run, global_settings.dry_run))
+        if effective:
+            return ExecutionResult(
+                status="skipped",
+                sql_executed="SELECT public.agent_reset_autovacuum('bluebox', 'rental')",
+            )
+        return ExecutionResult(
+            status="success",
+            sql_executed="SELECT public.agent_reset_autovacuum('bluebox', 'rental')",
+            duration_ms=7,
+        )
+
+    monkeypatch.setattr(healer, "execute", fake_execute)
+
+    def ro_handler(sql, params):
+        if "pg_class" in sql and "pg_namespace" in sql:
+            return [{"relkind": "r", "bytes": 100_000, "xid_age": 1000}]
+        if "FROM pg_stat_user_tables" in sql:
+            return [{"live": 1000, "dead": 10, "mod_since_analyze": 0, "reloptions": None}]
+        return []
+
+    def store_handler(sql, params):
+        if "INSERT INTO agent.audit" in sql:
+            recorded_audits.append((sql, params))
+            return []
+        if "count(*)" in sql:
+            return [{"n": 0}]
+        return []
+
+    client = _make_client(ro=_FakeStoreConn(ro_handler), store=_FakeStoreConn(store_handler))
+
+    # 1. Request-scoped dry_run=True runs skipped without mutating global settings.dry_run
+    resp_dry = client.post(
+        "/reset-autovacuum",
+        json={"target": "bluebox.rental", "dry_run": True},
+    )
+    assert resp_dry.status_code == 200
+    rec_dry = AuditRecord.model_validate(resp_dry.json())
+    assert rec_dry.action is not None
+    assert rec_dry.action.action_id == ActionId.RESET_AUTOVACUUM
+    assert rec_dry.decision.verdict == Verdict.ALLOW
+    assert rec_dry.result is not None and rec_dry.result.status == "skipped"
+    assert observed_calls == [(True, False)]
+    assert global_settings.dry_run is False
+
+    # 2. Request with dry_run=False executes live when global settings.dry_run=False
+    resp_live = client.post(
+        "/reset-autovacuum",
+        json={"target": "bluebox.rental", "dry_run": False},
+    )
+    assert resp_live.status_code == 200
+    rec_live = AuditRecord.model_validate(resp_live.json())
+    assert rec_live.result is not None and rec_live.result.status == "success"
+    assert observed_calls == [(True, False), (False, False)]
+
+    # 3. Additive safety: global DRY_RUN=true cannot be disabled by dry_run=false over HTTP
+    monkeypatch.setattr(global_settings, "dry_run", True)
+    resp_global_dry = client.post(
+        "/reset-autovacuum",
+        json={"target": "bluebox.rental", "dry_run": False},
+    )
+    assert resp_global_dry.status_code == 200
+    rec_global_dry = AuditRecord.model_validate(resp_global_dry.json())
+    assert rec_global_dry.result is not None and rec_global_dry.result.status == "skipped"
+    assert observed_calls == [(True, False), (False, False), (False, True)]
+    assert global_settings.dry_run is True
+
+    # 4. DB failure mid-execution returns 503 and never perturbs global settings.dry_run
+    monkeypatch.setattr(global_settings, "dry_run", False)
+
+    def _exploding_ro_handler(sql, params):
+        assert global_settings.dry_run is False
+        raise psycopg.OperationalError("bluebox connection lost mid-reset")
+
+    err_client = _make_client(ro=_FakeStoreConn(_exploding_ro_handler), store=_FakeStoreConn(store_handler))
+    err_resp = err_client.post(
+        "/reset-autovacuum",
+        json={"target": "bluebox.rental", "dry_run": True},
+    )
+    assert err_resp.status_code == 503
+    assert global_settings.dry_run is False
+
+    # 5. Protected schema passes regex validation and is denied by Policy Engine
+    resp_denied = client.post(
+        "/reset-autovacuum",
+        json={"target": "pg_catalog.pg_class", "dry_run": True},
+    )
+    assert resp_denied.status_code == 200
+    rec_denied = AuditRecord.model_validate(resp_denied.json())
+    assert rec_denied.decision.verdict == Verdict.DENY
+    assert rec_denied.result is None
+    assert global_settings.dry_run is False
+    assert len(recorded_audits) == 4
+
+    # 6. Invalid schema.table targets & unknown fields rejected with 422
+    for bad_target in (
+        "",
+        "rental",
+        "bluebox.",
+        ".rental",
+        "bluebox.rental; DROP TABLE x",
+        "1bluebox.rental",
+        "bluebox.1rental",
+        "bluebox.rental ",
+        "bluebox.rental\n",
+        "a.b.c",
+    ):
+        assert client.post("/reset-autovacuum", json={"target": bad_target}).status_code == 422
+    assert client.post(
+        "/reset-autovacuum",
+        json={"target": "bluebox.rental", "unexpected": 1},
+    ).status_code == 422
+
+
+def test_diagnoses_endpoint_returns_validated_records_newest_first_and_enforces_limit():
+    newer_id = uuid4()
+    older_id = uuid4()
+    finding_id = uuid4()
+    newer_report = DiagnosisReport(
+        question="Why is pid:100 blocking orders?",
+        root_cause="PID 100 holds RowExclusiveLock while idle in transaction.",
+        evidence=["pid:100 holds RowExclusiveLock on public.orders"],
+        recommended_steps=["Verify with service owner before terminating pid:100"],
+        confidence=0.92,
+        samples_agreeing=3,
+        samples_total=3,
+        critic_passed=True,
+        fallback_used=False,
+    )
+    older_report = DiagnosisReport(
+        question="Why is replication lagging?",
+        root_cause=None,
+        evidence=["standby1 replay lag 42MB"],
+        recommended_steps=["[Runbook: Streaming Replication Lag Diagnosis] Check standby I/O"],
+        confidence=0.0,
+        samples_agreeing=0,
+        samples_total=2,
+        critic_passed=None,
+        fallback_used=True,
+    )
+
+    captured: list[tuple[str, tuple]] = []
+
+    def handler(sql, params):
+        captured.append((sql, params))
+        assert "FROM agent.diagnoses" in sql
+        assert "ORDER BY ts DESC" in sql
+        return [
+            {
+                "id": newer_id,
+                "ts": datetime(2026, 12, 2, 15, 0, tzinfo=UTC),
+                "finding_id": finding_id,
+                "question": newer_report.question,
+                "root_cause": newer_report.root_cause,
+                "confidence": newer_report.confidence,
+                "samples_agreeing": newer_report.samples_agreeing,
+                "samples_total": newer_report.samples_total,
+                "critic_passed": newer_report.critic_passed,
+                "fallback_used": newer_report.fallback_used,
+                "report": newer_report.model_dump(mode="json"),
+                "live_snapshot": {"lock_graph": {"root_blockers": [100]}},
+                "trace": [{"step": "critic", "passed": True}],
+            },
+            {
+                "id": older_id,
+                "ts": datetime(2026, 12, 2, 14, 0, tzinfo=UTC),
+                "finding_id": None,
+                "question": older_report.question,
+                "root_cause": None,
+                "confidence": 0.0,
+                "samples_agreeing": 0,
+                "samples_total": 2,
+                "critic_passed": None,
+                "fallback_used": True,
+                "report": older_report.model_dump_json(),
+                "live_snapshot": "{}",
+                "trace": "[]",
+            },
+        ]
+
+    client = _make_client(store=_FakeStoreConn(handler))
+
+    resp = client.get("/diagnoses")
+    assert resp.status_code == 200
+    items = resp.json()
+    assert [item["id"] for item in items] == [str(newer_id), str(older_id)]
+    assert items[0]["finding_id"] == str(finding_id)
+    assert items[0]["critic_passed"] is True
+    assert items[0]["report"]["root_cause"] == newer_report.root_cause
+    assert items[0]["live_snapshot"] == {"lock_graph": {"root_blockers": [100]}}
+    assert items[0]["trace"] == [{"step": "critic", "passed": True}]
+    assert items[1]["fallback_used"] is True
+    assert items[1]["report"]["fallback_used"] is True
+    assert captured[0][1] == (20,)
+
+    # Custom limit
+    assert client.get("/diagnoses?limit=5").status_code == 200
+    assert captured[1][1] == (5,)
+
+    # Out-of-bounds limit rejected
+    assert client.get("/diagnoses?limit=0").status_code == 422
+    assert client.get("/diagnoses?limit=201").status_code == 422
+
+    # Store error returns 503
+    def _failing_store():
+        raise psycopg.OperationalError("appdb diagnoses unavailable")
+
+    assert _make_client(store=_failing_store).get("/diagnoses").status_code == 503
+
+
+def test_incidents_endpoint_returns_validated_records_newest_first_and_enforces_limit():
+    newer_id = uuid4()
+    older_id = uuid4()
+    finding_id = uuid4()
+
+    captured: list[tuple[str, tuple]] = []
+
+    def handler(sql, params):
+        captured.append((sql, params))
+        assert "FROM agent.incidents" in sql
+        assert "ORDER BY created_at DESC" in sql
+        assert "embedding" not in sql
+        return [
+            {
+                "id": newer_id,
+                "finding_id": finding_id,
+                "finding_type": "prepared_xact",
+                "target": "prepared_xact:xa_99",
+                "title": "Rolled back orphaned XA transaction",
+                "diagnosis_summary": "Prepared txn pinned OldestXmin for 20m.",
+                "remediation": "Ran ROLLBACK PREPARED 'xa_99' after coordinator check.",
+                "outcome": "resolved",
+                "confirmed": True,
+                "confirmed_by": "dba_oncall",
+                "confirmed_at": datetime(2026, 12, 2, 16, 5, tzinfo=UTC),
+                "topic_tags": ["prepared_xact", "2pc"],
+                "pg_version": "17",
+                "metadata": {"ticket": "INC-101"},
+                "created_at": datetime(2026, 12, 2, 16, 0, tzinfo=UTC),
+            },
+            {
+                "id": older_id,
+                "finding_id": None,
+                "finding_type": "index_waste",
+                "target": "public.idx_annual_report",
+                "title": "Annual report index is intentional",
+                "diagnosis_summary": "Only scanned during year-end batch.",
+                "remediation": "Keep index; do not drop.",
+                "outcome": "false_positive",
+                "confirmed": True,
+                "confirmed_by": "dba_lead",
+                "confirmed_at": datetime(2026, 12, 1, 10, 5, tzinfo=UTC),
+                "topic_tags": ["index_waste"],
+                "pg_version": "17",
+                "metadata": '{"note": "batch"}',
+                "created_at": datetime(2026, 12, 1, 10, 0, tzinfo=UTC),
+            },
+        ]
+
+    fake_store = _FakeStoreConn(handler)
+
+    # Store seam directly
+    rows = audit_store.list_incidents(store=fake_store, n=4)
+    assert [r["id"] for r in rows] == [newer_id, older_id]
+    assert captured[-1][1] == (4,)
+
+    # HTTP seam
+    client = _make_client(store=fake_store)
+    resp = client.get("/incidents")
+    assert resp.status_code == 200
+    items = resp.json()
+    assert [item["id"] for item in items] == [str(newer_id), str(older_id)]
+    assert items[0]["finding_id"] == str(finding_id)
+    assert items[0]["finding_type"] == "prepared_xact"
+    assert items[0]["outcome"] == "resolved"
+    assert items[0]["confirmed"] is True
+    assert items[0]["confirmed_by"] == "dba_oncall"
+    assert items[0]["metadata"] == {"ticket": "INC-101"}
+    assert items[1]["outcome"] == "false_positive"
+    assert items[1]["metadata"] == {"note": "batch"}
+    assert captured[-1][1] == (20,)
+
+    # Custom limit
+    assert client.get("/incidents?limit=8").status_code == 200
+    assert captured[-1][1] == (8,)
+
+    # Out-of-bounds limit rejected
+    assert client.get("/incidents?limit=0").status_code == 422
+    assert client.get("/incidents?limit=500").status_code == 422
+
+    # Store error returns 503
+    def _failing_store():
+        raise psycopg.OperationalError("appdb incidents unavailable")
+
+    assert _make_client(store=_failing_store).get("/incidents").status_code == 503
+
+
+
+
+
+
 
 
 

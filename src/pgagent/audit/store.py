@@ -3,7 +3,15 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid4
 
-from pgagent.schemas import AuditRecord, DiagnosisReport, Finding
+from pgagent.schemas import (
+    AuditRecord,
+    DiagnosisReport,
+    ExecutionStatus,
+    Finding,
+    FindingType,
+    RiskTier,
+    Verdict,
+)
 from pgagent.tools.db import use_store
 
 
@@ -68,12 +76,37 @@ def _parse_audit_record(raw: object) -> AuditRecord:
     return AuditRecord.model_validate(raw)
 
 
-def list_recent_records(store=None, n: int = 20) -> list[AuditRecord]:
+def list_recent_records(
+    store=None,
+    n: int = 20,
+    *,
+    verdict: Verdict | str | None = None,
+    tier: RiskTier | str | None = None,
+    finding_type: FindingType | str | None = None,
+    status: ExecutionStatus | str | None = None,
+) -> list[AuditRecord]:
     """Return recent full AuditRecord entries from appdb.agent.audit ordered newest first."""
+    clauses: list[str] = []
+    params: list[Any] = []
+    if verdict is not None:
+        clauses.append("verdict = %s")
+        params.append(Verdict(verdict).value)
+    if tier is not None:
+        clauses.append("tier = %s")
+        params.append(RiskTier(tier).value)
+    if finding_type is not None:
+        clauses.append("finding_type = %s")
+        params.append(FindingType(finding_type).value)
+    if status is not None:
+        clauses.append("status = %s")
+        params.append(ExecutionStatus(status).value)
+
+    where_sql = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+    params.append(n)
     with use_store(store) as c:
         rows = c.execute(
-            "SELECT record FROM agent.audit ORDER BY ts DESC LIMIT %s",
-            (n,),
+            f"SELECT record FROM agent.audit {where_sql}ORDER BY ts DESC LIMIT %s",
+            tuple(params),
         ).fetchall()
     return [_parse_audit_record(row["record"]) for row in rows]
 
@@ -168,9 +201,24 @@ def list_diagnoses(store=None, n: int = 20) -> list[dict]:
     with use_store(store) as c:
         return c.execute(
             "SELECT id, ts, finding_id, question, root_cause, confidence, "
-            "samples_agreeing, samples_total, critic_passed, fallback_used "
+            "samples_agreeing, samples_total, critic_passed, fallback_used, "
+            "report, live_snapshot, trace "
             "FROM agent.diagnoses "
             "ORDER BY ts DESC "
+            "LIMIT %s",
+            (n,),
+        ).fetchall()
+
+
+def list_incidents(store=None, n: int = 20) -> list[dict]:
+    """List recent Incident Memory entries from appdb.agent.incidents ordered newest first."""
+    with use_store(store) as c:
+        return c.execute(
+            "SELECT id, finding_id, finding_type, target, title, diagnosis_summary, remediation, "
+            "outcome, confirmed, confirmed_by, confirmed_at, topic_tags, pg_version, "
+            "metadata, created_at "
+            "FROM agent.incidents "
+            "ORDER BY created_at DESC "
             "LIMIT %s",
             (n,),
         ).fetchall()

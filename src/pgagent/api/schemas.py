@@ -1,13 +1,22 @@
 from __future__ import annotations
 
+import json
 from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 
 from pgagent.copilot.pipeline import EscalatedStatus
-from pgagent.schemas import ActionId, FindingType, IncidentOutcome, RiskTier, Strict
+from pgagent.policy.catalog import IDENT
+from pgagent.schemas import (
+    ActionId,
+    DiagnosisReport,
+    FindingType,
+    IncidentOutcome,
+    RiskTier,
+    Strict,
+)
 
 
 class DatabaseConnectivity(Strict):
@@ -104,3 +113,96 @@ class IncidentConfirmResponse(Strict):
     outcome: IncidentOutcome
     confirmed: Literal[True] = True
     confirmed_by: str
+
+
+class SeedKBResponse(Strict):
+    seeded_chunks: int = Field(ge=0)
+
+
+_IDENT_BODY = IDENT.removeprefix("^").removesuffix("$")
+TARGET_TABLE_PATTERN = rf"^{_IDENT_BODY}\.{_IDENT_BODY}$"
+
+
+class ResetAutovacuumRequest(Strict):
+    target: str = Field(pattern=TARGET_TABLE_PATTERN)
+    dry_run: bool = False
+
+
+class DiagnosisRecordItem(Strict):
+    id: UUID
+    ts: datetime
+    finding_id: UUID | None = None
+    question: str
+    root_cause: str | None = None
+    confidence: float = Field(ge=0, le=1)
+    samples_agreeing: int = 0
+    samples_total: int = 0
+    critic_passed: bool | None = None
+    fallback_used: bool = False
+    report: DiagnosisReport | None = None
+    live_snapshot: dict[str, Any] = Field(default_factory=dict)
+    trace: list[dict[str, Any]] = Field(default_factory=list)
+
+    @field_validator("report", mode="before")
+    @classmethod
+    def _decode_report(cls, value: object) -> object:
+        if isinstance(value, str):
+            return json.loads(value)
+        return value
+
+    @field_validator("live_snapshot", mode="before")
+    @classmethod
+    def _decode_live_snapshot(cls, value: object) -> object:
+        if value is None:
+            return {}
+        if isinstance(value, str):
+            return json.loads(value)
+        return value
+
+    @field_validator("trace", mode="before")
+    @classmethod
+    def _decode_trace(cls, value: object) -> object:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            return json.loads(value)
+        return value
+
+
+class IncidentMemoryItem(Strict):
+    id: UUID
+    finding_id: UUID | None = None
+    finding_type: FindingType
+    target: str
+    title: str
+    diagnosis_summary: str
+    remediation: str
+    outcome: IncidentOutcome | None = None
+    confirmed: bool
+    confirmed_by: str | None = None
+    confirmed_at: datetime | None = None
+    topic_tags: list[str] = Field(default_factory=list)
+    pg_version: str = "17"
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime
+
+    @field_validator("metadata", mode="before")
+    @classmethod
+    def _decode_metadata(cls, value: object) -> object:
+        if value is None:
+            return {}
+        if isinstance(value, str):
+            return json.loads(value)
+        return value
+
+    @field_validator("topic_tags", mode="before")
+    @classmethod
+    def _normalize_topic_tags(cls, value: object) -> object:
+        if value is None:
+            return []
+        return list(value) if isinstance(value, (list, tuple)) else value
+
+    @field_validator("pg_version", mode="before")
+    @classmethod
+    def _default_pg_version(cls, value: object) -> object:
+        return "17" if value is None else str(value)
