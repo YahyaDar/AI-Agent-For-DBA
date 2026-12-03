@@ -1,49 +1,58 @@
-# AI-Agent-For-DBA: Autonomous & Copilot DBA for PostgreSQL
+# AI-Agent-For-DBA (`pgAgent`): Autonomous & Copilot DBA for PostgreSQL
 
-**AI-Agent-For-DBA** (`ai-agent-for-dba`) is a deterministic, safety-first PostgreSQL health monitoring, autonomous healing, and on-demand AI DBA copilot system. 
+**AI-Agent-For-DBA** (`pgagent`) is a deterministic, safety-first PostgreSQL health monitoring, autonomous healing, RAG-backed incident memory, and on-demand AI DBA copilot system.
 
-Designed around strict operational guardrails, `pgAgent` separates **deterministic automated remediation** from **LLM-assisted root-cause analysis**, ensuring predictable, auditable actions on production-like PostgreSQL topologies.
+Designed around strict operational guardrails, `pgAgent` separates **deterministic automated remediation** from **LLM-assisted root-cause analysis**, ensuring predictable, auditable actions on production-like PostgreSQL 17 topologies.
 
 ---
 
 ## Key Architectural Principles
 
-* **Deterministic Policy Engine ([ADR-0001](docs/adr/0001-deterministic-policy-engine.md)):** Routine remediation decisions are driven by a strictly typed, rule-based policy engine (`pgagent.policy`) rather than non-deterministic LLM outputs.
-* **Dual-Database Isolation ([ADR-0002](docs/adr/0002-dual-database-target-store-split.md)):** Operational state, audit logs, and policy execution history are isolated in a dedicated audit store (`pgagent.audit`), separate from the monitored target PostgreSQL cluster.
-* **Immediate Escalation & On-Demand Copilot ([ADR-0003](docs/adr/0003-immediate-escalation-on-demand-copilot.md)):** High-risk anomalies or blocked policy preconditions immediately escalate to human operators, paired with an on-demand RAG-backed copilot (`pgagent.copilot` & `pgagent.rag`) for deep diagnostics.
+* **Deterministic Policy Engine ([ADR-0001](docs/adr/0001-deterministic-policy-engine.md)):** Routine remediation decisions are driven by a strictly typed, code-only policy engine (`pgagent.policy`) rather than non-deterministic LLM outputs. Every SQL execution is rendered from fixed templates and validated via `pglast` AST checks.
+* **Dual-Database Isolation ([ADR-0002](docs/adr/0002-dual-database-target-store-split.md)):** Operational state, immutable audit trails (`agent.audit`), diagnosis traces (`agent.diagnoses`), `pgvector` runbooks (`agent.kb_chunks`), and **Incident Memory** (`agent.incidents`) are isolated in `appdb` (`agent_store`), separate from the monitored target cluster `bluebox` (`agent_ro`, `agent_exec`).
+* **Immediate Escalation & On-Demand Copilot ([ADR-0003](docs/adr/0003-immediate-escalation-on-demand-copilot.md)):** High-risk anomalies or blocked policy preconditions immediately emit an **Escalation Alert** without blocking the Healer loop on LLM calls, paired with an on-demand **Advisory Copilot** (`pgagent.copilot` & `pgagent.rag`) using **Self-Consistency Voting** and a **Critic** verifier.
 * **Least-Privilege Remediation ([ADR-0004](docs/adr/0004-security-definer-autovacuum-tuning.md)):** Privileged operations like per-table `autovacuum` tuning are encapsulated behind audited `SECURITY DEFINER` database functions rather than granting superuser roles to the agent.
-* **Precondition Safety Gates ([ADR-0005](docs/adr/0005-policy-preconditions-escalate-on-gate-block.md)):** Every automated action passes through strict safety gates (e.g., replication lag checks, lock/blocking thresholds, wraparound margins). If a gate blocks execution, the agent halts and escalates.
+* **Precondition Safety Gates ([ADR-0005](docs/adr/0005-policy-preconditions-escalate-on-gate-block.md)):** Automated actions pass through strict safety gates (Vacuum Futility, XID emergency ceiling, Load Gate, size limits, allowlists, rate limits, and cooldowns).
+
+---
+
+## Capabilities Implemented
+
+* **15 PostgreSQL Anomaly Detectors (`src/pgagent/checks/`):**
+  * **Low-risk autonomous:** `table_bloat` (`vacuum_table`), `stale_stats` (`analyze_table`).
+  * **Medium-risk guarded autonomous:** `idle_in_txn` (`terminate_backend`), `xid_wraparound` (`vacuum_freeze`), `index_bloat` (`reindex_concurrently`), `conn_exhaustion` (`terminate_idle_conn`), `runaway_query` (`cancel_backend`), `autovacuum_lag` (`tune_autovacuum` / `reset_autovacuum`).
+  * **High-risk escalate-only:** `lock_wait` (transitive root-blocker resolution), `replication_lag`, `inactive_replication_slot`, `prepared_xact`, `sequence_exhaustion`, `deadlock`, `index_waste`.
+* **Agent Store RAG & Incident Memory (`src/pgagent/rag/`):** `pgvector` HNSW knowledge base (`kb_chunks`) + human-confirmed **Incident Memory** (`incidents`) wrapped as untrusted data context (`<untrusted_data>`).
+* **On-Demand Advisory Copilot (`src/pgagent/copilot/`):** Live read-only `bluebox` telemetry snapshot + `EXPLAIN` (never `ANALYZE`) + RAG retrieval + Self-Consistency Voting + Critic validation + deterministic offline fallback when no LLM key is configured.
+* **FastAPI Service (`src/pgagent/api/`):** HTTP endpoints for `/health`, `/audit`, `/escalations` (live-enriched), `/diagnose`, and `/incidents/confirm`.
 
 ---
 
 ## Repository Structure
 
 ```text
-├── docker/                 # Multi-node PostgreSQL lab (Primary + Streaming Replica)
+├── docker/                 # Multi-node PostgreSQL 17 lab (Primary + Streaming Replica)
 ├── docs/
 │   ├── adr/                # Architecture Decision Records (0001–0005)
 │   ├── agents/             # Domain context, triage labels, and issue-tracker workflows
-│   └── architecture.md     # System design & component dataflow
-├── scenarios/              # Reproducible failure & chaos injection scenarios
-│   ├── bloat.py            # Table bloat simulation
-│   ├── idle_in_txn.py      # Long-running idle-in-transaction blockers
-│   ├── index_bloat.py      # Index bloat & fragmentation
-│   ├── replication_lag.py  # Streaming replication delay simulation
-│   ├── stale_stats.py      # Outdated planner statistics
-│   └── xid_wraparound.py   # Transaction ID (XID) wraparound pressure
-├── scripts/                # Lab provisioning, calibration, and Phase 1 verification
+│   ├── images/             # Walkthrough screenshots
+│   ├── architecture.md     # System design & role least-privilege matrix
+│   ├── policies.md         # Authoritative Policy Engine & detector reference
+│   └── walkthrough.md      # End-to-end lab, CLI & API walkthrough with screenshots
+├── scenarios/              # Reproducible failure & chaos injection scenarios + catalog
+├── scripts/                # Lab provisioning, setup.sql, calibration, and verification
 ├── src/pgagent/
-│   ├── api/                # Service API layer
-│   ├── audit/              # Immutable audit trail & state store
-│   ├── checks/             # PostgreSQL catalog & health probes
-│   ├── copilot/            # On-demand AI DBA diagnostic assistant
-│   ├── executor/           # Guarded remediation action runners
+│   ├── api/                # FastAPI service (/health, /audit, /escalations, /diagnose, /incidents/confirm)
+│   ├── audit/              # Immutable audit trail & escalation queries (appdb.agent.audit)
+│   ├── checks/             # Read-only PostgreSQL catalog & health probes
+│   ├── copilot/            # On-demand Advisory Copilot (voting, critic, OpenRouter client)
+│   ├── executor/           # Guarded remediation runners, Victim Records, post-conditions
 │   ├── policy/             # Deterministic policy catalog & evaluation engine
-│   ├── rag/                # Runbook & PostgreSQL documentation retrieval
+│   ├── rag/                # pgvector knowledge base & Incident Memory retrieval
 │   ├── tools/              # Low-level DB connection & PG inspection utilities
-│   ├── cli.py              # Command-line interface entrypoint
+│   ├── cli.py              # CLI entrypoint (check, once, run, audit, escalations, diagnose, seed-kb, reset-autovacuum)
 │   └── healer.py           # Main observe-decide-act-audit control loop
-├── tests/                  # Unit, integration, guard, and adversarial policy test suites
+├── tests/                  # Unit, guard, adversarial, RAG, Copilot, API, and live lab tests
 └── workload/               # Continuous traffic generators (steady, churn, chaos)
 ```
 
@@ -52,7 +61,7 @@ Designed around strict operational guardrails, `pgAgent` separates **determinist
 ## Quickstart & Local Lab
 
 ### Prerequisites
-* Python `>= 3.11` (managed via [`uv`](https://docs.astral.sh/uv/))
+* Python `>= 3.12` (managed via [`uv`](https://docs.astral.sh/uv/))
 * Docker & Docker Compose
 
 ### 1. Environment & Dependencies
@@ -64,53 +73,54 @@ uv sync
 ### 2. Spin Up the PostgreSQL Primary/Replica Lab
 ```bash
 docker compose up -d --build
-# Or rebuild and initialize schemas/roles from scratch:
+docker compose exec -T primary psql -U postgres -v ON_ERROR_STOP=1 < scripts/setup.sql
+uv run python -m pgagent.cli seed-kb
+# Or run a full clean rebuild from scratch:
 bash scripts/lab_rebuild.sh
 ```
 
-### 3. Run Workloads & Fault Scenarios
-Simulate realistic database traffic and inject specific PostgreSQL failure modes:
+### 3. Run the CLI, Scenarios & API
 ```bash
-# Start background workload (steady + churn)
-bash workload/run.sh
+# Read-only health inspection
+uv run pgagent check
 
-# Trigger a specific diagnostic/healing scenario
-uv run python -m scenarios.run bloat
-uv run python -m scenarios.run idle_in_txn
-uv run python -m scenarios.run replication_lag
+# Inject a fault scenario and run one healer cycle
+uv run python -m scenarios.run bloat inject
+uv run pgagent once
+
+# Inspect audit records and open escalations
+uv run pgagent audit -n 20
+uv run pgagent escalations -n 20
+
+# Run on-demand Advisory Copilot diagnosis
+uv run pgagent diagnose --finding-id <uuid>
+uv run pgagent diagnose "Why is replication lag increasing?"
+
+# Start the FastAPI service (Swagger UI at http://127.0.0.1:8000/docs)
+uv run uvicorn pgagent.api.app:app --host 127.0.0.1 --port 8000
 ```
 
-### 4. Run the Healer & Verification Suite
-```bash
-# Execute the pgAgent CLI
-uv run pgagent --help
-
-# Run threshold calibration and Phase 1 end-to-end verification
-bash scripts/run_calibration.sh
-bash scripts/verify_phase1.sh
-```
+See [docs/walkthrough.md](docs/walkthrough.md) for a complete step-by-step walkthrough with screenshots.
 
 ---
 
 ## Testing
 
-The test suite covers policy evaluation, safety gate enforcement, adversarial edge cases, and end-to-end healer integration:
-
 ```bash
+# Unit & offline tests (no Docker required)
+uv run pytest -m "not lab"
+
+# Full suite including live Docker lab integration tests
 uv run pytest
 ```
-
-Key test suites include:
-* `tests/test_policy_guards.py` & `tests/test_policy_adversarial.py` — Validates precondition gates and resistance to unsafe remediation triggers.
-* `tests/test_blocking_kill.py` — Tests safe termination of blocking `idle in transaction` sessions.
-* `tests/test_wraparound_and_index_policies.py` — Verifies XID wraparound and index bloat remediation boundaries.
-* `tests/test_healer_integration.py` — End-to-end loop verification against the containerized database.
 
 ---
 
 ## Documentation
 
-* [System Architecture](docs/architecture.md)
+* [Agent Walkthrough (with Screenshots)](docs/walkthrough.md)
+* [Policy & Detector Reference](docs/policies.md)
+* [System Architecture & Roles](docs/architecture.md)
 * [Domain Glossary](GLOSSARY.md)
-* [Agent Guidelines & Triage](AGENTS.md)
+* [Project Roadmap](roadmap.md)
 * [Architecture Decision Records (ADRs)](docs/adr/)
