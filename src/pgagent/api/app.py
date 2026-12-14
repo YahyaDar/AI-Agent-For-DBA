@@ -2,11 +2,13 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Annotated, Any, Literal
 
 import psycopg
 from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from psycopg.conninfo import conninfo_to_dict
 
 from pgagent import healer
@@ -62,6 +64,7 @@ from pgagent.schemas import (
 )
 
 _SEVERITY_ORDER = {"critical": 0, "warning": 1, "info": 2}
+STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 
 def _sort_findings(findings: list[Finding]) -> list[Finding]:
@@ -212,11 +215,16 @@ def create_app() -> FastAPI:
         lifespan=_lifespan,
     )
     app.state.healer_runner = HealerRunner()
+    app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
     @app.exception_handler(psycopg.Error)
     def _handle_db_error(_request: Request, exc: psycopg.Error) -> JSONResponse:
         msg = str(exc).splitlines()[0] or "database unavailable"
         return JSONResponse(status_code=503, content={"detail": f"Database error: {msg}"})
+
+    @app.get("/", include_in_schema=False)
+    def web_ui_index() -> FileResponse:
+        return FileResponse(STATIC_DIR / "index.html")
 
     @app.get("/health", response_model=HealthResponse)
     def health(

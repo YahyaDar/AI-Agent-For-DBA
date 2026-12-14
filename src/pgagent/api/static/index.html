@@ -1,0 +1,339 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>pgagent — PostgreSQL Autonomous &amp; Advisory DBA</title>
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="topbar-row">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">pg</div>
+          <div class="brand-text">
+            <h1 class="brand-title">pgagent</h1>
+            <p class="brand-subtitle">Autonomous &amp; Advisory PostgreSQL DBA</p>
+          </div>
+        </div>
+
+        <div class="topbar-actions">
+          <span id="overall-status-pill" class="status-pill status-pill--loading" aria-live="polite">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span id="overall-status-text">Connecting…</span>
+          </span>
+          <span id="summary-updated-at" class="meta-timestamp" title="Last summary refresh">—</span>
+          <button type="button" id="btn-refresh-summary" class="btn btn--ghost btn--sm" title="Refresh cluster summary">
+            Refresh Status
+          </button>
+          <a href="/docs" class="btn btn--ghost btn--sm" target="_blank" rel="noopener noreferrer">
+            API Docs
+          </a>
+        </div>
+      </div>
+
+      <section id="summary-bar" class="summary-bar" aria-label="Cluster Summary">
+        <article class="summary-card" id="summary-bluebox" data-state="loading">
+          <div class="summary-card__label">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span>Monitored Target</span>
+          </div>
+          <div class="summary-card__value" data-field="status">Checking…</div>
+          <div class="summary-card__meta mono" data-field="meta">bluebox</div>
+        </article>
+
+        <article class="summary-card" id="summary-appdb" data-state="loading">
+          <div class="summary-card__label">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span>Agent Store</span>
+          </div>
+          <div class="summary-card__value" data-field="status">Checking…</div>
+          <div class="summary-card__meta mono" data-field="meta">appdb</div>
+        </article>
+
+        <article class="summary-card" id="summary-llm" data-state="loading">
+          <div class="summary-card__label">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span>Advisory LLM</span>
+          </div>
+          <div class="summary-card__value" data-field="status">Checking…</div>
+          <div class="summary-card__meta mono" data-field="meta">—</div>
+        </article>
+
+        <article class="summary-card" id="summary-healer" data-state="loading">
+          <div class="summary-card__label">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span>Healer</span>
+            <span class="mini-badge" data-field="mode" hidden></span>
+          </div>
+          <div class="summary-card__value" data-field="status">Checking…</div>
+          <div class="summary-card__meta" data-field="meta">—</div>
+        </article>
+
+        <button
+          type="button"
+          class="summary-card summary-card--interactive"
+          id="summary-escalations"
+          data-state="loading"
+          data-jump-tab="copilot"
+          title="Open Advisory Copilot escalations"
+        >
+          <div class="summary-card__label">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span>Open Escalations</span>
+          </div>
+          <div class="summary-card__value" data-field="status">—</div>
+          <div class="summary-card__meta" data-field="meta">Awaiting DBA review</div>
+        </button>
+
+        <article class="summary-card" id="summary-rate-limit" data-state="loading">
+          <div class="summary-card__label">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span>Rate Limit (1h)</span>
+          </div>
+          <div class="summary-card__value mono" data-field="status">— / —</div>
+          <div class="rate-bar" aria-hidden="true">
+            <div class="rate-bar__fill" data-field="bar" style="width: 0%"></div>
+          </div>
+          <div class="summary-card__meta" data-field="meta">Autonomous actions budget</div>
+        </article>
+      </section>
+
+      <div id="summary-error" class="inline-alert inline-alert--error" role="alert" hidden></div>
+
+      <nav class="tab-nav" role="tablist" aria-label="Primary Views">
+        <button
+          type="button"
+          class="tab-btn"
+          id="tab-dashboard"
+          role="tab"
+          aria-selected="true"
+          aria-controls="panel-dashboard"
+          data-tab="dashboard"
+        >
+          Dashboard
+        </button>
+        <button
+          type="button"
+          class="tab-btn"
+          id="tab-healer"
+          role="tab"
+          aria-selected="false"
+          aria-controls="panel-healer"
+          data-tab="healer"
+          tabindex="-1"
+        >
+          Healer &amp; Admin
+        </button>
+        <button
+          type="button"
+          class="tab-btn"
+          id="tab-copilot"
+          role="tab"
+          aria-selected="false"
+          aria-controls="panel-copilot"
+          data-tab="copilot"
+          tabindex="-1"
+        >
+          <span>Advisory Copilot</span>
+          <span id="nav-escalations-badge" class="count-pill" hidden>0</span>
+        </button>
+        <button
+          type="button"
+          class="tab-btn"
+          id="tab-audit"
+          role="tab"
+          aria-selected="false"
+          aria-controls="panel-audit"
+          data-tab="audit"
+          tabindex="-1"
+        >
+          Audit &amp; Logs
+        </button>
+        <button
+          type="button"
+          class="tab-btn"
+          id="tab-memory"
+          role="tab"
+          aria-selected="false"
+          aria-controls="panel-memory"
+          data-tab="memory"
+          tabindex="-1"
+        >
+          Incident Memory &amp; Diagnoses
+        </button>
+      </nav>
+    </header>
+
+    <main class="workspace">
+      <section
+        id="panel-dashboard"
+        class="tab-panel"
+        role="tabpanel"
+        aria-labelledby="tab-dashboard"
+        data-panel="dashboard"
+      >
+        <div id="dashboard-overview" class="overview-grid" aria-label="Cluster Overview">
+          <article class="panel-card">
+            <div class="panel-card__head">
+              <h2 class="panel-card__title">Active Findings</h2>
+              <span id="overview-findings-total" class="kpi-number mono">—</span>
+            </div>
+            <div id="overview-severity-breakdown" class="metric-pills"></div>
+            <div id="overview-tier-breakdown" class="metric-subrow"></div>
+          </article>
+
+          <article class="panel-card">
+            <div class="panel-card__head">
+              <h2 class="panel-card__title">Policy Verdicts (24h)</h2>
+              <span class="panel-card__hint">Agent Store audit</span>
+            </div>
+            <div id="overview-verdicts-breakdown" class="metric-pills"></div>
+            <p class="panel-card__caption">
+              Deterministic Policy Engine outcomes recorded over the last 24 hours.
+            </p>
+          </article>
+
+          <article class="panel-card">
+            <div class="panel-card__head">
+              <h2 class="panel-card__title">Runtime Guardrails</h2>
+              <span class="panel-card__hint">From /health</span>
+            </div>
+            <dl id="overview-config-list" class="config-dl"></dl>
+          </article>
+        </div>
+
+        <section id="live-checks-panel" class="panel-card checks-panel" aria-labelledby="live-checks-heading">
+          <div class="checks-header">
+            <div class="checks-header__title-group">
+              <h2 id="live-checks-heading" class="section-title">Live Telemetry Checks</h2>
+              <span class="code-chip">pgagent check</span>
+              <span id="checks-total-badge" class="count-pill count-pill--neutral">0</span>
+            </div>
+
+            <div class="checks-header__controls">
+              <span id="checks-updated-at" class="meta-timestamp">Not fetched yet</span>
+              <label class="toggle-control" for="checks-autorefresh">
+                <input type="checkbox" id="checks-autorefresh">
+                <span>Auto-refresh (15s)</span>
+              </label>
+              <button type="button" id="btn-refresh-checks" class="btn btn--primary btn--sm">
+                Refresh Checks
+              </button>
+            </div>
+          </div>
+
+          <div class="checks-toolbar">
+            <div class="filter-group" id="checks-severity-filters" role="group" aria-label="Filter findings by severity">
+              <button type="button" class="filter-chip is-active" data-severity="all">
+                All <span class="filter-chip__count" data-count="all">0</span>
+              </button>
+              <button type="button" class="filter-chip filter-chip--critical" data-severity="critical">
+                Critical <span class="filter-chip__count" data-count="critical">0</span>
+              </button>
+              <button type="button" class="filter-chip filter-chip--warning" data-severity="warning">
+                Warning <span class="filter-chip__count" data-count="warning">0</span>
+              </button>
+              <button type="button" class="filter-chip filter-chip--info" data-severity="info">
+                Info <span class="filter-chip__count" data-count="info">0</span>
+              </button>
+            </div>
+
+            <div class="search-box">
+              <label class="sr-only" for="checks-search">Filter findings</label>
+              <input
+                type="search"
+                id="checks-search"
+                class="search-input"
+                placeholder="Filter by finding type, target, or evidence…"
+                autocomplete="off"
+              >
+            </div>
+          </div>
+
+          <div id="checks-error" class="inline-alert inline-alert--error" role="alert" hidden></div>
+
+          <div id="checks-list" class="checks-list" aria-live="polite">
+            <div class="empty-state">Loading live checks from Monitored Target…</div>
+          </div>
+        </section>
+      </section>
+
+      <section
+        id="panel-healer"
+        class="tab-panel"
+        role="tabpanel"
+        aria-labelledby="tab-healer"
+        data-panel="healer"
+        hidden
+      >
+        <div id="healer-view-root" class="panel-card placeholder-panel">
+          <h2 class="section-title">Healer &amp; Admin</h2>
+          <p class="placeholder-panel__copy">
+            Autonomous Healer controls (<code>once</code>, scheduled <code>start</code>/<code>stop</code>, live cycle log stream)
+            and admin actions (<code>reset-autovacuum</code>, <code>seed-kb</code>) will mount in this view.
+          </p>
+          <p class="placeholder-panel__status" data-slot="healer-snapshot"></p>
+        </div>
+      </section>
+
+      <section
+        id="panel-copilot"
+        class="tab-panel"
+        role="tabpanel"
+        aria-labelledby="tab-copilot"
+        data-panel="copilot"
+        hidden
+      >
+        <div id="copilot-view-root" class="panel-card placeholder-panel">
+          <h2 class="section-title">Advisory Copilot</h2>
+          <p class="placeholder-panel__copy">
+            Escalation queue, on-demand Self-Consistency Voting diagnosis, live remediation polling, and
+            Incident Outcome confirmation will mount in this view.
+          </p>
+          <p class="placeholder-panel__status" data-slot="copilot-snapshot"></p>
+        </div>
+      </section>
+
+      <section
+        id="panel-audit"
+        class="tab-panel"
+        role="tabpanel"
+        aria-labelledby="tab-audit"
+        data-panel="audit"
+        hidden
+      >
+        <div id="audit-view-root" class="panel-card placeholder-panel">
+          <h2 class="section-title">Audit &amp; Logs</h2>
+          <p class="placeholder-panel__copy">
+            Filterable <code>appdb.agent.audit</code> viewer with expandable before/after metrics, Policy Engine checks,
+            and Victim Records will mount in this view.
+          </p>
+          <p class="placeholder-panel__status" data-slot="audit-snapshot"></p>
+        </div>
+      </section>
+
+      <section
+        id="panel-memory"
+        class="tab-panel"
+        role="tabpanel"
+        aria-labelledby="tab-memory"
+        data-panel="memory"
+        hidden
+      >
+        <div id="memory-view-root" class="panel-card placeholder-panel">
+          <h2 class="section-title">Incident Memory &amp; Diagnoses</h2>
+          <p class="placeholder-panel__copy">
+            Historical Advisory Copilot diagnoses (<code>appdb.agent.diagnoses</code>) and human-confirmed
+            Incident Memory entries (<code>appdb.agent.incidents</code>) will mount in this view.
+          </p>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script type="module" src="/static/js/main.js"></script>
+</body>
+</html>

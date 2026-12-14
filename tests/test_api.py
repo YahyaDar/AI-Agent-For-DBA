@@ -1806,6 +1806,93 @@ def test_summary_degrades_gracefully_when_bluebox_or_appdb_unreachable():
     assert body3["recent_verdicts"] == {"allow": 0, "deny": 0, "escalate": 0}
 
 
+def test_root_serves_web_ui_html_without_shadowing_swagger_docs():
+    client = _make_client()
+
+    resp = client.get("/")
+    assert resp.status_code == 200
+    assert "text/html" in resp.headers["content-type"]
+    assert "<!doctype html>" in resp.text.lower()
+
+    docs_resp = client.get("/docs")
+    assert docs_resp.status_code == 200
+    assert "text/html" in docs_resp.headers["content-type"]
+    assert "swagger" in docs_resp.text.lower()
+
+
+def test_static_mount_serves_css_js_index_and_rejects_missing_or_traversal():
+    import re
+
+    client = _make_client()
+    html = client.get("/").text
+
+    referenced_assets = re.findall(r'''(?:href|src)=["'](/static/[^"']+)["']''', html)
+    assert "/static/styles.css" in referenced_assets
+    assert "/static/favicon.svg" in referenced_assets
+    assert "/static/js/main.js" in referenced_assets
+
+    for asset_path in referenced_assets:
+        resp = client.get(asset_path)
+        assert resp.status_code == 200, f"Referenced asset failed: {asset_path}"
+        ctype = resp.headers["content-type"].lower()
+        if asset_path.endswith(".css"):
+            assert "text/css" in ctype
+        elif asset_path.endswith(".js"):
+            assert "javascript" in ctype
+        elif asset_path.endswith(".svg"):
+            assert "image/svg+xml" in ctype
+
+    # Verify every transitively imported ES module under /static/js/ is served with JS MIME type
+    visited_modules: set[str] = set()
+    pending_modules = [p for p in referenced_assets if p.endswith(".js")]
+    while pending_modules:
+        mod_path = pending_modules.pop()
+        if mod_path in visited_modules:
+            continue
+        visited_modules.add(mod_path)
+        mod_resp = client.get(mod_path)
+        assert mod_resp.status_code == 200, f"Imported JS module failed: {mod_path}"
+        assert "javascript" in mod_resp.headers["content-type"].lower()
+        base_dir = mod_path.rsplit("/", 1)[0]
+        for rel_import in re.findall(r'''from\s+["'](\./[^"']+)["']''', mod_resp.text):
+            pending_modules.append(f"{base_dir}/{rel_import.removeprefix('./')}")
+
+    assert "/static/js/api.js" in visited_modules
+    assert "/static/js/formatters.js" in visited_modules
+    assert "/static/js/summary_bar.js" in visited_modules
+    assert "/static/js/dashboard.js" in visited_modules
+    assert "/static/js/router.js" in visited_modules
+
+    static_index = client.get("/static/index.html")
+    assert static_index.status_code == 200
+    assert "text/html" in static_index.headers["content-type"]
+
+    assert client.get("/static/nonexistent-asset.js").status_code == 404
+    traversal = client.get("/static/%2e%2e/app.py")
+    assert traversal.status_code == 404
+    assert "create_app" not in traversal.text
+
+
+def test_web_ui_shell_exposes_five_navigation_tabs_summary_bar_and_live_checks_controls():
+    client = _make_client()
+    resp = client.get("/")
+    assert resp.status_code == 200
+    html = resp.text
+
+    for tab_label in (
+        "Dashboard",
+        "Healer &amp; Admin",
+        "Advisory Copilot",
+        "Audit &amp; Logs",
+        "Incident Memory &amp; Diagnoses",
+    ):
+        assert tab_label in html, f"Missing navigation tab: {tab_label}"
+
+    assert 'id="summary-bar"' in html
+    assert 'id="panel-dashboard"' in html
+    assert 'id="live-checks-panel"' in html
+    assert "Refresh Checks" in html
+    assert 'id="checks-autorefresh"' in html
 
 
 
